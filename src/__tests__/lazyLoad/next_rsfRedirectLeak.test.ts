@@ -149,7 +149,9 @@ describe("isRscLeakResponse", () => {
     });
 
     it("ignores rendered NEXT_REDIRECT text without an error record", () => {
-        expect(isRscLeakResponse(rsc(page16('["$","div",null,{"children":"NEXT_REDIRECT documentation"}]')))).toBe(false);
+        expect(isRscLeakResponse(rsc(page16('["$","div",null,{"children":"NEXT_REDIRECT documentation"}]')))).toBe(
+            false
+        );
     });
 });
 
@@ -162,7 +164,10 @@ describe("extractInterceptionSegments", () => {
     });
 
     it("reads the (...) and (..)(..) markers", () => {
-        expect(extractInterceptionSegments('["(...)feed",{}],["(..)(..)item",{}]')).toEqual(["(...)feed", "(..)(..)item"]);
+        expect(extractInterceptionSegments('["(...)feed",{}],["(..)(..)item",{}]')).toEqual([
+            "(...)feed",
+            "(..)(..)item",
+        ]);
     });
 
     it("decodes HTML-inlined Flight data first", () => {
