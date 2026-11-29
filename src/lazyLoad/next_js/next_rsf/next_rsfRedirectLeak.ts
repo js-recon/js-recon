@@ -1,5 +1,8 @@
 import rawRequest, { type RawResponse } from "../../../exploit/utility/rawRequest.js";
-import { containsNextRedirectMarker, containsRenderedPageSegment, decodeHtmlFlight } from "./rsfShared.js";
+import { containsRenderedPageSegment, decodeHtmlFlight } from "./rsfShared.js";
+
+const containsRedirectRecord = (flight: string): boolean =>
+    /(?:^|[\n,])[0-9a-f]+:E\{[^\n]*"digest"\s*:\s*"NEXT_REDIRECT;/.test(flight);
 
 /**
  * A layout that authenticates by calling `redirect()` doesn't stop the page
@@ -18,14 +21,14 @@ import { containsNextRedirectMarker, containsRenderedPageSegment, decodeHtmlFlig
 export const isRedirectBodyLeak = (baseline: RawResponse): boolean => {
     if (baseline.status < 300 || baseline.status >= 400 || !baseline.body) return false;
     const flight = decodeHtmlFlight(baseline.body);
-    return containsNextRedirectMarker(flight) && containsRenderedPageSegment(flight);
+    return containsRedirectRecord(flight) && containsRenderedPageSegment(flight);
 };
 
 /** True when an RSC response carries a rendered page segment next to the layout's redirect. */
 export const isRscLeakResponse = (res: RawResponse): boolean =>
     res.status === 200 &&
     (res.headers["content-type"] ?? "").includes("text/x-component") &&
-    containsNextRedirectMarker(res.body) &&
+    containsRedirectRecord(res.body) &&
     containsRenderedPageSegment(res.body);
 
 /**

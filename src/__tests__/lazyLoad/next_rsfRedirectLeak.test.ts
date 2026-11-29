@@ -122,6 +122,11 @@ describe("isRedirectBodyLeak", () => {
         const body = asHtml(page16('["$","div",null,{}]'));
         expect(isRedirectBodyLeak({ status: 302, headers: {}, body })).toBe(false);
     });
+
+    it("does not treat rendered NEXT_REDIRECT text as a redirect record", () => {
+        const body = asHtml(page16('["$","div",null,{"children":"NEXT_REDIRECT documentation"}]'));
+        expect(isRedirectBodyLeak({ status: 302, headers: {}, body })).toBe(false);
+    });
 });
 
 describe("isRscLeakResponse", () => {
@@ -142,6 +147,10 @@ describe("isRscLeakResponse", () => {
     it("ignores an ordinary page with no redirect", () => {
         expect(isRscLeakResponse(rsc(page16('["$","div",null,{}]')))).toBe(false);
     });
+
+    it("ignores rendered NEXT_REDIRECT text without an error record", () => {
+        expect(isRscLeakResponse(rsc(page16('["$","div",null,{"children":"NEXT_REDIRECT documentation"}]')))).toBe(false);
+    });
 });
 
 describe("extractInterceptionSegments", () => {
@@ -153,11 +162,17 @@ describe("extractInterceptionSegments", () => {
     });
 
     it("reads the (...) and (..)(..) markers", () => {
-        expect(extractInterceptionSegments('["(...)feed"],["(..)(..)item"]')).toEqual(["(...)feed", "(..)(..)item"]);
+        expect(extractInterceptionSegments('["(...)feed",{}],["(..)(..)item",{}]')).toEqual(["(...)feed", "(..)(..)item"]);
     });
 
     it("decodes HTML-inlined Flight data first", () => {
         expect(extractInterceptionSegments(asHtml('e:[["children",{"s":"(..)pub"}]]\n'))).toEqual(["(..)pub"]);
+    });
+
+    it("ignores rendered text that resembles an intercepting segment", () => {
+        const rendered = '0:["$","p",null,{"children":"(..)photo"}]';
+        expect(extractInterceptionSegments(rendered)).toEqual([]);
+        expect(extractInterceptionSegments(asHtml(rendered))).toEqual([]);
     });
 
     it("ignores route groups and plain parenthesized text", () => {

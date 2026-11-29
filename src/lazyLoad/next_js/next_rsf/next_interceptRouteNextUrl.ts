@@ -123,8 +123,10 @@ const INTERCEPTION_MARKER = /^\((?:\.{1,3}|\.\.\)\(\.\.)\)/;
  */
 export const extractInterceptionSegments = (body: string): string[] => {
     const flight = decodeHtmlFlight(body) || body;
-    const found = flight.matchAll(/"(\((?:\.{1,3}|\.\.\)\(\.\.)\)[^"\\]*)"/g);
-    return [...new Set([...found].map((m) => m[1]))];
+    const objects = flight.matchAll(/\{\s*"s"\s*:\s*"(\((?:\.{1,3}|\.\.\)\(\.\.)\)[^"\\]*)"/g);
+    const tuples = flight.matchAll(/\[\s*"(\((?:\.{1,3}|\.\.\)\(\.\.)\)[^"\\]*)"\s*,\s*\{/g);
+    const found = [...objects, ...tuples].sort((a, b) => a.index - b.index);
+    return [...new Set(found.map((m) => m[1]))];
 };
 
 /** Fills every path-to-regexp param (`:id`, `:slug*`, `:id(\\d+)`) with a literal `1`. */
