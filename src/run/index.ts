@@ -5,6 +5,7 @@ import map from "../map/index.js";
 import * as globalsUtil from "../utility/globals.js";
 import * as fs from "fs";
 import lazyLoad from "../lazyLoad/index.js";
+import { resolveRetireOutputPath, runRetireJs } from "../lazyLoad/retireJs.js";
 import chalk from "chalk";
 import CONFIG from "../globalConfig.js";
 import analyze from "../analyze/index.js";
@@ -1024,6 +1025,8 @@ const buildDashboardTargetEntries = (cmd: any, isBatch: boolean) => {
 
 export default async (cmd: any): Promise<void> => {
     const resolvedTargets = resolveTargetInputs(cmd.url);
+    if (cmd.retireJs && cmd.cacheOnly) throw new Error("--retire-js cannot be combined with --cache-only: Retire.js may fetch its vulnerability database");
+    if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(cmd.retireJsOutput, ".", true);
     configureProxy(cmd);
     if (getOxylabsFallbackConfiguration().enabled) globalsUtil.setUseProxy(false);
     // Snapshot the originally-configured proxy state so `processUrl`'s --proxy-waf-fallback check
@@ -1079,6 +1082,11 @@ export default async (cmd: any): Promise<void> => {
                     runCommand._includeMethods ?? [],
                     runCommand._excludeMethods ?? []
                 );
+                if (cmd.retireJs && !shouldSkipTarget()) {
+                    const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, ".", false);
+                    await runRetireJs(runCommand.output, reportPath);
+                    printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
+                }
                 if (cmd.webStatsDashboard) dashboardState.markCompleted(resolvedTargets.targets[0]);
                 compressAfterRelease = !shouldSkipTarget();
             } catch (e) {
@@ -1135,6 +1143,11 @@ export default async (cmd: any): Promise<void> => {
                             runCommand._includeMethods ?? [],
                             runCommand._excludeMethods ?? []
                         );
+                        if (cmd.retireJs && !shouldSkipTarget()) {
+                            const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, thisTargetDir, true);
+                            await runRetireJs(thisTargetDir, reportPath);
+                            printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
+                        }
                         if (cmd.webStatsDashboard) {
                             if (shouldSkipTarget()) dashboardState.markSkipped(url);
                             else dashboardState.markCompleted(url);

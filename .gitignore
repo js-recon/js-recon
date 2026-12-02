@@ -170,6 +170,7 @@ output.*
 graph.pg
 taintwire.json
 taintwire.sarif
+retire.txt
 
 collisions.*
 # Claude documentation files: tracked in the private js-recon-agentic-files repo

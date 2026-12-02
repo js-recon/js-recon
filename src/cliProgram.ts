@@ -784,6 +784,8 @@ export function buildProgram(): Command {
     program
         .command("run")
         .description("Run all modules")
+        .option("--retire-js", "Scan downloaded JavaScript for known vulnerable libraries", false)
+        .option("--retire-js-output <path>", "Retire.js text report path", "retire.txt")
         .option(
             "-u, --url <url/list/file>",
             "Target URL, comma-separated URLs, or target file; may be repeated",

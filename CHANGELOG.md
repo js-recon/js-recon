@@ -1,5 +1,11 @@
 # Change Log
 
+## 2.1.0-alpha.7 - 2026-12-02
+
+### Added
+
+- `run --retire-js` scans downloaded JavaScript for libraries with known vulnerabilities using Retire.js. It writes a text report to `retire.txt` by default, or to the path given by `--retire-js-output`. Batch runs write a separate report per target. The scan runs after discovery and before compression; findings do not make the run fail. Retire.js may download its vulnerability database and cannot be combined with `--cache-only`. (`run`)
+
 ## 2.1.0-alpha.6 - 2026-11-29
 
 ### Added
