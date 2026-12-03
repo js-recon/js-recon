@@ -343,7 +343,7 @@ export function buildProgram(): Command {
                 Number(cmd.rscParamBruteforceLimit),
                 cmd.wordlist
             );
-            if (cmd.compressJsFiles) compressDirectory(cmd.output, cmd.compressJsFiles);
+            if (cmd.compressJsFiles) await compressDirectory(cmd.output, cmd.compressJsFiles);
         });
 
     program
@@ -784,6 +784,8 @@ export function buildProgram(): Command {
     program
         .command("run")
         .description("Run all modules")
+        .option("--retire-js", "Scan downloaded JavaScript for known vulnerable libraries", false)
+        .option("--retire-js-output <path>", "Retire.js text report path", "retire.txt")
         .option(
             "-u, --url <url/list/file>",
             "Target URL, comma-separated URLs, or target file; may be repeated",

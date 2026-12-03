@@ -5,6 +5,7 @@ import map from "../map/index.js";
 import * as globalsUtil from "../utility/globals.js";
 import * as fs from "fs";
 import lazyLoad from "../lazyLoad/index.js";
+import { resolveRetireOutputPath, runRetireJs } from "../lazyLoad/retireJs.js";
 import chalk from "chalk";
 import CONFIG from "../globalConfig.js";
 import analyze from "../analyze/index.js";
@@ -1024,6 +1025,11 @@ const buildDashboardTargetEntries = (cmd: any, isBatch: boolean) => {
 
 export default async (cmd: any): Promise<void> => {
     const resolvedTargets = resolveTargetInputs(cmd.url);
+    if (cmd.retireJs && cmd.cacheOnly)
+        throw new Error(
+            "--retire-js cannot be combined with --cache-only: Retire.js may fetch its vulnerability database"
+        );
+    if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(cmd.retireJsOutput, ".", true);
     configureProxy(cmd);
     if (getOxylabsFallbackConfiguration().enabled) globalsUtil.setUseProxy(false);
     // Snapshot the originally-configured proxy state so `processUrl`'s --proxy-waf-fallback check
@@ -1079,6 +1085,11 @@ export default async (cmd: any): Promise<void> => {
                     runCommand._includeMethods ?? [],
                     runCommand._excludeMethods ?? []
                 );
+                if (cmd.retireJs && !shouldSkipTarget()) {
+                    const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, ".", false);
+                    await runRetireJs(runCommand.output, reportPath);
+                    printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
+                }
                 if (cmd.webStatsDashboard) dashboardState.markCompleted(resolvedTargets.targets[0]);
                 compressAfterRelease = !shouldSkipTarget();
             } catch (e) {
@@ -1135,6 +1146,11 @@ export default async (cmd: any): Promise<void> => {
                             runCommand._includeMethods ?? [],
                             runCommand._excludeMethods ?? []
                         );
+                        if (cmd.retireJs && !shouldSkipTarget()) {
+                            const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, thisTargetDir, true);
+                            await runRetireJs(thisTargetDir, reportPath);
+                            printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
+                        }
                         if (cmd.webStatsDashboard) {
                             if (shouldSkipTarget()) dashboardState.markSkipped(url);
                             else dashboardState.markCompleted(url);
@@ -1164,7 +1180,7 @@ export default async (cmd: any): Promise<void> => {
                 } finally {
                     targetReservation.release();
                 }
-                if (compressTarget && cmd.compressJsFiles) compressDirectory(thisTargetDir, cmd.compressJsFiles);
+                if (compressTarget && cmd.compressJsFiles) await compressDirectory(thisTargetDir, cmd.compressJsFiles);
             }
             if (failedTargets > 0) {
                 // Every target was attempted: a partial failure gets its own exit code so a caller
@@ -1189,7 +1205,8 @@ export default async (cmd: any): Promise<void> => {
             removeSigintHandler();
             outputReservation.release();
         }
-        if (compressAfterRelease && cmd.compressJsFiles) compressDirectory(runCommand.output, cmd.compressJsFiles);
+        if (compressAfterRelease && cmd.compressJsFiles)
+            await compressDirectory(runCommand.output, cmd.compressJsFiles);
         process.exit(process.exitCode ?? 0);
     }
 };
