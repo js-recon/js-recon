@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
 const Downloader = require("cmake-js/lib/downloader.js");
+const Dist = require("cmake-js/lib/dist.js");
 const directories: string[] = [];
 
 const fixture = (): { archive: Buffer; output: string } => {
@@ -24,11 +25,28 @@ const fixture = (): { archive: Buffer; output: string } => {
 };
 
 afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 describe("cmake-js tar compatibility", () => {
+    it("does not cache unverified headers and waits for parallel downloads", async () => {
+        const { output } = fixture();
+        vi.spyOn(Dist.prototype, "_downloadShaSums").mockResolvedValue([]);
+        vi.spyOn(Dist.prototype, "_downloadTar").mockImplementation(async function (this: any) {
+            fs.writeFileSync(path.join(this.internalPath, "bad.h"), "unverified");
+            throw new Error("checksum mismatch");
+        });
+        let finished = false;
+        vi.spyOn(Dist.prototype, "_downloadLibs").mockImplementation(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            finished = true;
+        });
+        await expect(new Dist({ runtimeDirectory: output }).download()).rejects.toThrow("checksum mismatch");
+        expect(finished).toBe(true);
+        expect(fs.existsSync(path.join(output, "bad.h"))).toBe(false);
+    });
     it("extracts headers and waits for extraction to finish", async () => {
         const { archive, output } = fixture();
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(archive)));

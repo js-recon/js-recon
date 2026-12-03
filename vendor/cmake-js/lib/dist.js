@@ -95,9 +95,18 @@ class Dist {
 	async download() {
 		const log = this.log
 		log.info('DIST', 'Downloading distribution files to: ' + this.internalPath)
-		await fs.ensureDir(this.internalPath)
-		const sums = await this._downloadShaSums()
-		await Promise.all([this._downloadLibs(sums), this._downloadTar(sums)])
+		const stagingPath = await fs.mkdtemp(path.join(os.tmpdir(), 'cmake-js-dist-'))
+		try {
+			const staging = new Dist({ ...this.options, runtimeDirectory: stagingPath })
+			const sums = await staging._downloadShaSums()
+			const results = await Promise.allSettled([staging._downloadLibs(sums), staging._downloadTar(sums)])
+			const failure = results.find(result => result.status === 'rejected')
+			if (failure) throw failure.reason
+			await fs.ensureDir(this.internalPath)
+			await fs.copy(stagingPath, this.internalPath)
+		} finally {
+			await fs.remove(stagingPath)
+		}
 	}
 	async _downloadShaSums() {
 		if (this.targetOptions.runtime === 'node') {
