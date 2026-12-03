@@ -12,7 +12,10 @@ export const resolveRetireOutputPath = (output: string, workingDir: string, isBa
     const root = path.resolve(workingDir);
     const result = path.resolve(root, output);
     const relative = path.relative(root, result);
-    if (isBatch && (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`))) {
+    if (
+        isBatch &&
+        (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+    ) {
         throw new Error("Retire.js output path must stay inside the target directory in batch mode");
     }
     return result;
@@ -24,7 +27,23 @@ export const runRetireJs = async (downloadDir: string, outputPath: string): Prom
     try {
         const cli = require.resolve("retire/lib/cli.js");
         await new Promise<void>((resolve, reject) => {
-            const child = spawn(process.execPath, [cli, "--path", downloadDir, "--outputformat", "text", "--outputpath", temporary, "--ext", "js,mjs", "--exitwith", "0"], { stdio: "inherit" });
+            const child = spawn(
+                process.execPath,
+                [
+                    cli,
+                    "--path",
+                    downloadDir,
+                    "--outputformat",
+                    "text",
+                    "--outputpath",
+                    temporary,
+                    "--ext",
+                    "js,mjs",
+                    "--exitwith",
+                    "0",
+                ],
+                { stdio: "inherit" }
+            );
             child.once("error", reject);
             child.once("close", (code) => {
                 if (code === 0) return resolve();

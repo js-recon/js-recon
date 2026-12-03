@@ -84,7 +84,10 @@ class Downloader {
 		}
 		const gunzip = zlib.createGunzip()
 		// JS Recon patch: tar 8 consumes a Node-readable input and returns a promise.
-		const extracting = tar.extract({ ...options, input: gunzip })
+		const extracting = tar.extract({ ...options, input: gunzip.iterator({ destroyOnReturn: false }) })
+		// tar can finish before the gzip stream ends; drain the remainder so the
+		// download finishes and its checksum covers the complete response.
+		extracting.then(() => gunzip.resume(), () => gunzip.destroy())
 		const [sum] = await Promise.all([this.downloadToStream(url, gunzip, options.hash), extracting])
 		this.testSum(url, sum, options)
 		return sum

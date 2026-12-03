@@ -33,21 +33,44 @@ describe("cmake-js tar compatibility", () => {
         const { archive, output } = fixture();
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(archive)));
         const sum = createHash("sha256").update(archive).digest("hex");
-        await expect(new Downloader().downloadTgz("https://example.invalid/headers.tgz", {
-            cwd: output,
-            hash: "sha256",
-            sum,
-        })).resolves.toBe(sum);
+        await expect(
+            new Downloader().downloadTgz("https://example.invalid/headers.tgz", {
+                cwd: output,
+                hash: "sha256",
+                sum,
+            })
+        ).resolves.toBe(sum);
         expect(fs.readFileSync(path.join(output, "node.h"), "utf8")).toBe("fixture header contents");
     });
 
     it("rejects a downloaded archive whose checksum does not match", async () => {
         const { archive, output } = fixture();
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(archive)));
-        await expect(new Downloader().downloadTgz("https://example.invalid/headers.tgz", {
-            cwd: output,
-            hash: "sha256",
-            sum: "not-the-hash",
-        })).rejects.toThrow("mismatch");
+        await expect(
+            new Downloader().downloadTgz("https://example.invalid/headers.tgz", {
+                cwd: output,
+                hash: "sha256",
+                sum: "not-the-hash",
+            })
+        ).rejects.toThrow("mismatch");
+    });
+
+    it("drains a gzip response after the tar end marker", async () => {
+        const { archive, output } = fixture();
+        const trailing = zlib.gzipSync(Buffer.alloc(1024 * 1024));
+        const bytes = Buffer.concat([archive, trailing]);
+        const stream = new ReadableStream({
+            async start(controller) {
+                controller.enqueue(archive);
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                controller.enqueue(trailing);
+                controller.close();
+            },
+        });
+        vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(stream)));
+        const sum = createHash("sha256").update(bytes).digest("hex");
+        await expect(
+            new Downloader().downloadTgz("https://example.invalid/headers.tgz", { cwd: output, hash: "sha256", sum })
+        ).resolves.toBe(sum);
     });
 });
