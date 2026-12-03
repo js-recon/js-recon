@@ -24,18 +24,14 @@ afterEach(() => {
 describe("Retire.js report paths", () => {
     it("resolves single-target relative paths from the current directory", () => {
         expect(resolveRetireOutputPath("retire.txt", ".", false)).toBe(path.resolve("retire.txt"));
-        expect(resolveRetireOutputPath("custom/findings.txt", ".", false)).toBe(
-            path.resolve("custom/findings.txt")
-        );
+        expect(resolveRetireOutputPath("custom/findings.txt", ".", false)).toBe(path.resolve("custom/findings.txt"));
     });
 
     it("keeps batch reports separate for every target", () => {
         const root = tempDir();
         const first = path.join(root, "first");
         const second = path.join(root, "second");
-        expect(resolveRetireOutputPath("reports/retire.txt", first, true)).toBe(
-            path.join(first, "reports/retire.txt")
-        );
+        expect(resolveRetireOutputPath("reports/retire.txt", first, true)).toBe(path.join(first, "reports/retire.txt"));
         expect(resolveRetireOutputPath("reports/retire.txt", second, true)).toBe(
             path.join(second, "reports/retire.txt")
         );
@@ -65,7 +61,19 @@ describe("Retire.js invocation", () => {
         expect(spawn).toHaveBeenCalledOnce();
         const [executable, args] = spawn.mock.calls[0];
         expect(executable).toBe(process.execPath);
-        expect(args).toEqual(expect.arrayContaining(["--path", dir, "--outputformat", "text", "--outputpath", "--ext", "js,mjs", "--exitwith", "0"]));
+        expect(args).toEqual(
+            expect.arrayContaining([
+                "--path",
+                dir,
+                "--outputformat",
+                "text",
+                "--outputpath",
+                "--ext",
+                "js,mjs",
+                "--exitwith",
+                "0",
+            ])
+        );
         expect(args[args.indexOf("--outputpath") + 1]).not.toBe(report);
         expect(fs.readFileSync(report, "utf8")).toContain("jquery");
     });

@@ -1025,7 +1025,10 @@ const buildDashboardTargetEntries = (cmd: any, isBatch: boolean) => {
 
 export default async (cmd: any): Promise<void> => {
     const resolvedTargets = resolveTargetInputs(cmd.url);
-    if (cmd.retireJs && cmd.cacheOnly) throw new Error("--retire-js cannot be combined with --cache-only: Retire.js may fetch its vulnerability database");
+    if (cmd.retireJs && cmd.cacheOnly)
+        throw new Error(
+            "--retire-js cannot be combined with --cache-only: Retire.js may fetch its vulnerability database"
+        );
     if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(cmd.retireJsOutput, ".", true);
     configureProxy(cmd);
     if (getOxylabsFallbackConfiguration().enabled) globalsUtil.setUseProxy(false);
@@ -1202,7 +1205,8 @@ export default async (cmd: any): Promise<void> => {
             removeSigintHandler();
             outputReservation.release();
         }
-        if (compressAfterRelease && cmd.compressJsFiles) await compressDirectory(runCommand.output, cmd.compressJsFiles);
+        if (compressAfterRelease && cmd.compressJsFiles)
+            await compressDirectory(runCommand.output, cmd.compressJsFiles);
         process.exit(process.exitCode ?? 0);
     }
 };

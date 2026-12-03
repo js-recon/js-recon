@@ -86,13 +86,13 @@ Options:
 
 - [CMake](http://www.cmake.org/download/)
 - A proper C/C++ compiler toolchain of the given platform
-  - **Windows**:
-    - [Visual C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). If you installed nodejs with the installer, you can install these when prompted.
-    - An alternate way is to install the [Chocolatey package manager](https://chocolatey.org/install), and run `choco install visualstudio2017-workload-vctools` in an Administrator Powershell
-    - If you have multiple versions installed, you can select a specific version with `npm config set msvs_version 2017` (Note: this will also affect `node-gyp`)
-  - **Unix/Posix**:
-    - Clang or GCC
-    - Ninja or Make (Ninja will be picked if both present)
+    - **Windows**:
+        - [Visual C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/). If you installed nodejs with the installer, you can install these when prompted.
+        - An alternate way is to install the [Chocolatey package manager](https://chocolatey.org/install), and run `choco install visualstudio2017-workload-vctools` in an Administrator Powershell
+        - If you have multiple versions installed, you can select a specific version with `npm config set msvs_version 2017` (Note: this will also affect `node-gyp`)
+    - **Unix/Posix**:
+        - Clang or GCC
+        - Ninja or Make (Ninja will be picked if both present)
 
 ## Usage
 
@@ -255,24 +255,24 @@ You can configure runtimes for compiling target for all depending CMake.js modul
 
 ```json
 {
-	"name": "ta-taram-taram",
-	"description": "pa-param-pam-pam",
-	"version": "1.0.0",
-	"main": "app.js",
-	"cmake-js": {
-		"runtime": "node",
-		"runtimeVersion": "0.12.0",
-		"arch": "ia32"
-	}
+    "name": "ta-taram-taram",
+    "description": "pa-param-pam-pam",
+    "version": "1.0.0",
+    "main": "app.js",
+    "cmake-js": {
+        "runtime": "node",
+        "runtimeVersion": "0.12.0",
+        "arch": "ia32"
+    }
 }
 ```
 
 Available settings:
 
 - **runtime**: application's target runtime, possible values are:
-  - `node`: Node.js
-  - `nw`: nw.js
-  - `electron`: Electron
+    - `node`: Node.js
+    - `nw`: nw.js
+    - `electron`: Electron
 - **runtimeVersion**: version of the application's target runtime, for example: `0.12.1`
 - **arch**: architecture of application's target runtime (eg: `x64`, `ia32`, `arm64`, `arm`). _Notice: on non-Windows systems the C++ toolset's architecture's gonna be used despite this setting. If you don't specify this on Windows, then architecture of the main node runtime is gonna be used, so you have to choose a matching nw.js runtime._
 
@@ -336,11 +336,11 @@ To make compatible your NW.js application with any NAN CMake.js based modules, w
 
 ```json
 {
-	"cmake-js": {
-		"runtime": "nw",
-		"runtimeVersion": "nw.js-version-here",
-		"arch": "whatever-setting-is-appropriate-for-your-application's-windows-build"
-	}
+    "cmake-js": {
+        "runtime": "nw",
+        "runtimeVersion": "nw.js-version-here",
+        "arch": "whatever-setting-is-appropriate-for-your-application's-windows-build"
+    }
 }
 ```
 
@@ -375,12 +375,13 @@ build environment.
 
 Because you are using CMake, there are many ways to load libraries in your CMakeLists.txt.  
 Various places on the internet and in the CMake docs will suggest various approaches you can take. Common ones are:
-* [conan](https://conan.io/) (This may not work properly currently; we hope to improve support in a future release)
-* [vcpkg](https://vcpkg.io/) (This may not work properly currently; we hope to improve support in a future release)
-* [hunter](https://github.com/cpp-pm/hunter)
-* [CMake ExternalProject](https://cmake.org/cmake/help/latest/module/ExternalProject.html)
-* If on linux, using system libraries from the system package-manager
-* Importing as a git submodule
+
+- [conan](https://conan.io/) (This may not work properly currently; we hope to improve support in a future release)
+- [vcpkg](https://vcpkg.io/) (This may not work properly currently; we hope to improve support in a future release)
+- [hunter](https://github.com/cpp-pm/hunter)
+- [CMake ExternalProject](https://cmake.org/cmake/help/latest/module/ExternalProject.html)
+- If on linux, using system libraries from the system package-manager
+- Importing as a git submodule
 
 We aim to be agnostic about how to use CMake, so it should be possible to use whatever approach you desire.
 

@@ -1,65 +1,65 @@
 {
-  "name": "cmake-js",
-  "description": "CMake.js - a Node.js native addon build tool",
-  "license": "MIT",
-  "keywords": [
-    "native",
-    "addon",
-    "module",
-    "c",
-    "c++",
-    "bindings",
-    "build",
-    "buildtools",
-    "cmake",
-    "nw.js",
-    "electron",
-    "boost",
-    "nan",
-    "napi",
-    "node-api",
-    "node-addon-api"
-  ],
-  "main": "lib",
-  "version": "8.0.0",
-  "author": "G\u00e1bor Mez\u0151 aka unbornchikken",
-  "maintainers": [
-    {
-      "name": "Julian Waller",
-      "email": "git@julusian.co.uk",
-      "url": "https://github.com/julusian/"
-    }
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git://github.com/cmake-js/cmake-js.git"
-  },
-  "bin": {
-    "cmake-js": "./bin/cmake-js"
-  },
-  "engines": {
-    "node": "^20.17.0 || >=22.9.0"
-  },
-  "dependencies": {
-    "debug": "^4.4.3",
-    "fs-extra": "^11.3.3",
-    "node-api-headers": "^1.8.0",
-    "rc": "1.2.8",
-    "semver": "^7.7.3",
-    "tar": "8.1.0",
-    "url-join": "^4.0.1",
-    "which": "^6.0.0",
-    "yargs": "^17.7.2"
-  },
-  "scripts": {
-    "test": "mocha tests",
-    "lint": "eslint lib bin/cmake-js tests"
-  },
-  "files": [
-    "lib",
-    "bin",
-    "*.md",
-    "bindings.js",
-    "bindings.d.ts"
-  ]
+    "name": "cmake-js",
+    "description": "CMake.js - a Node.js native addon build tool",
+    "license": "MIT",
+    "keywords": [
+        "native",
+        "addon",
+        "module",
+        "c",
+        "c++",
+        "bindings",
+        "build",
+        "buildtools",
+        "cmake",
+        "nw.js",
+        "electron",
+        "boost",
+        "nan",
+        "napi",
+        "node-api",
+        "node-addon-api"
+    ],
+    "main": "lib",
+    "version": "8.0.0",
+    "author": "G\u00e1bor Mez\u0151 aka unbornchikken",
+    "maintainers": [
+        {
+            "name": "Julian Waller",
+            "email": "git@julusian.co.uk",
+            "url": "https://github.com/julusian/"
+        }
+    ],
+    "repository": {
+        "type": "git",
+        "url": "git://github.com/cmake-js/cmake-js.git"
+    },
+    "bin": {
+        "cmake-js": "./bin/cmake-js"
+    },
+    "engines": {
+        "node": "^20.17.0 || >=22.9.0"
+    },
+    "dependencies": {
+        "debug": "^4.4.3",
+        "fs-extra": "^11.3.3",
+        "node-api-headers": "^1.8.0",
+        "rc": "1.2.8",
+        "semver": "^7.7.3",
+        "tar": "8.1.0",
+        "url-join": "^4.0.1",
+        "which": "^6.0.0",
+        "yargs": "^17.7.2"
+    },
+    "scripts": {
+        "test": "mocha tests",
+        "lint": "eslint lib bin/cmake-js tests"
+    },
+    "files": [
+        "lib",
+        "bin",
+        "*.md",
+        "bindings.js",
+        "bindings.d.ts"
+    ]
 }
