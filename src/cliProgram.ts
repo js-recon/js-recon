@@ -343,7 +343,7 @@ export function buildProgram(): Command {
                 Number(cmd.rscParamBruteforceLimit),
                 cmd.wordlist
             );
-            if (cmd.compressJsFiles) compressDirectory(cmd.output, cmd.compressJsFiles);
+            if (cmd.compressJsFiles) await compressDirectory(cmd.output, cmd.compressJsFiles);
         });
 
     program

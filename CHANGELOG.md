@@ -1,6 +1,11 @@
 # Change Log
 
-## 2.1.0-alpha.7 - 2026-12-02
+## 2.1.0-alpha.7 - 2026-12-03
+
+### Security
+
+- Updated `tar`, `ws`, and transitive `glob`, `minimatch`, and `cross-spawn` dependencies to address npm audit vulnerabilities. Archive creation uses the updated `tar` streaming API. (`lazyload`, `run`)
+- The npm package now includes only distribution files, preventing local scan output and cache files from being packaged accidentally.
 
 ### Added
 

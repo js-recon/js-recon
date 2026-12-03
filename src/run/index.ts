@@ -1177,7 +1177,7 @@ export default async (cmd: any): Promise<void> => {
                 } finally {
                     targetReservation.release();
                 }
-                if (compressTarget && cmd.compressJsFiles) compressDirectory(thisTargetDir, cmd.compressJsFiles);
+                if (compressTarget && cmd.compressJsFiles) await compressDirectory(thisTargetDir, cmd.compressJsFiles);
             }
             if (failedTargets > 0) {
                 // Every target was attempted: a partial failure gets its own exit code so a caller
@@ -1202,7 +1202,7 @@ export default async (cmd: any): Promise<void> => {
             removeSigintHandler();
             outputReservation.release();
         }
-        if (compressAfterRelease && cmd.compressJsFiles) compressDirectory(runCommand.output, cmd.compressJsFiles);
+        if (compressAfterRelease && cmd.compressJsFiles) await compressDirectory(runCommand.output, cmd.compressJsFiles);
         process.exit(process.exitCode ?? 0);
     }
 };

@@ -124,13 +124,24 @@ const writeAll = (fd: number, buf: Buffer): void => {
     }
 };
 
-const writeTar = (dir: string, type: string, fd: number): void => {
+const writeTar = async (dir: string, type: string, fd: number): Promise<void> => {
     const root = path.basename(dir);
-    const pack = tar.c(
+    // Pack each hard-linked path as a regular file. Exposing nlink=1 to the packer
+    // avoids tar's inode deduplication while retaining its normal identity checks.
+    const archiveFs = {
+        ...fs.promises,
+        lstat: async (...args: Parameters<typeof fs.promises.lstat>) => {
+            const stat = await fs.promises.lstat(...args);
+            if (stat.isFile()) (stat as any).nlink = typeof stat.nlink === "bigint" ? BigInt(1) : 1;
+            return stat;
+        },
+    };
+    const pack = tar.create(
         {
             cwd: path.dirname(dir),
-            sync: true,
+            fs: archiveFs,
             portable: true, // no uid/gid/user names
+            strict: true,
             preservePaths: false, // strip leading "/" and refuse ".." members
             gzip: type === "gzip",
             brotli: type === "brotli",
@@ -140,17 +151,14 @@ const writeTar = (dir: string, type: string, fd: number): void => {
                 if (p !== root) entryName(root, path.relative(root, p));
                 return true;
             },
-            // Hard-linked files are stored as full copies, never as Link entries.
-            linkCache: { get: () => undefined, set: () => undefined },
             // Plain 0644/0755 modes: no setuid/setgid/sticky or world-writable bits are carried over.
             onWriteEntry: (entry: any) => {
-                if (entry.stat)
-                    entry.stat.mode = (entry.stat.mode & ~0o7777) | (entry.stat.isDirectory() ? 0o755 : 0o644);
+                entry.mode = entry.type === "Directory" ? 0o755 : 0o644;
             },
         } as any,
         [root]
-    ) as unknown as NodeJS.EventEmitter;
-    pack.on("data", (chunk: Buffer) => writeAll(fd, chunk));
+    ) as unknown as ReadableStream<Uint8Array>;
+    for await (const chunk of pack as unknown as AsyncIterable<Uint8Array>) writeAll(fd, Buffer.from(chunk));
 };
 
 /**
@@ -158,7 +166,7 @@ const writeTar = (dir: string, type: string, fd: number): void => {
  * never overwritten. On failure the directory is kept, the partial archive is removed and
  * `process.exitCode` is set to 42. Returns the archive path or null.
  */
-export const compressDirectory = (dir: string, type: string): string | null => {
+export const compressDirectory = async (dir: string, type: string): Promise<string | null> => {
     const source = path.resolve(dir);
     const archive = source + COMPRESSION_TYPES[type];
     let stat: fs.Stats;
@@ -178,7 +186,7 @@ export const compressDirectory = (dir: string, type: string): string | null => {
     }
     try {
         if (type === "zip") writeZip(source, fd);
-        else writeTar(source, type, fd);
+        else await writeTar(source, type, fd);
         fs.closeSync(fd);
         fd = undefined;
     } catch (err) {
