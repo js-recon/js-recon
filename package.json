@@ -1,6 +1,6 @@
 {
     "name": "@js-recon/js-recon",
-    "version": "2.1.0-alpha.8",
+    "version": "2.1.0-alpha.9",
     "description": "JS Recon Tool",
     "files": [
         "build/",
