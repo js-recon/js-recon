@@ -6,6 +6,10 @@
 
 - Include native binaries for all supported platforms in the npm package, restoring Homebrew installation on macOS.
 
+### Changed
+
+- Update the JS Recon tagline to “Reverse-engineer the modern web”.
+
 ## 2.1.0-alpha.8 - 2026-12-04
 
 ### Fixed
