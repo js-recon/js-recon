@@ -52,7 +52,7 @@
         "cmake-js": "file:vendor/cmake-js",
         "commander": "14.0.0",
         "datatables.net": "2.3.8",
-        "datatables.net-dt": "2.3.8",
+        "datatables.net-dt": "3.1.6",
         "esquery": "1.7.0",
         "express": "5.2.1",
         "fs-extra": "10.1.0",
