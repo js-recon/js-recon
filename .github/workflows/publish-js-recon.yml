@@ -106,6 +106,10 @@ jobs:
       - run: npm run build
       - name: Ensure npm CLI supports OIDC trusted publishing
         run: npm install -g npm@11
+      - name: Prepare platform native bundles
+        run: node scripts/prepare-native-bundles.mjs
+      - name: Verify release package contents
+        run: node scripts/verify-release-package.mjs
       - name: Stage release to npm via OIDC
         run: |
           TAG="latest"

@@ -1,5 +1,11 @@
 # Change Log
 
+## 2.1.0-alpha.9 - 2026-12-04
+
+### Fixed
+
+- Include native binaries for all supported platforms in the npm package, restoring Homebrew installation on macOS.
+
 ## 2.1.0-alpha.8 - 2026-12-04
 
 ### Fixed
