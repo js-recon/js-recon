@@ -1,5 +1,11 @@
 # Change Log
 
+## 2.1.0-alpha.8 - 2026-12-04
+
+### Fixed
+
+- Include the browser plugin's `fs-extra` dependency in the npm package so browser-based scans work in global and container installations.
+
 ## 2.1.0-alpha.7 - 2026-12-03
 
 ### Security
