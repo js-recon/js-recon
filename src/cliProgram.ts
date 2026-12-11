@@ -1262,8 +1262,8 @@ export function buildProgram(): Command {
             .option("--output-json <file>", "Findings file, in the analyze.json format", "taintwire.json")
             .option("--output-sarif <file>", "Also write the findings to this SARIF 2.1.0 file")
             .option(
-                "--suppress-confined",
-                "Leave out findings whose value lands in a position that is safe for their rule (a same-origin path, the query, a selector, a pinned postMessage origin)"
+                "--show-explained-fp",
+                "Also print the findings that an interceptor or confinement explains as safe (hidden by default; the output files always have them, with suppressed/suppressReason)"
             )
             .option(
                 "--disable-rules-version-check",
@@ -1276,7 +1276,7 @@ export function buildProgram(): Command {
             { json: cmd.outputJson, sarif: cmd.outputSarif },
             limits(cmd),
             cmd.disableRulesVersionCheck,
-            cmd.suppressConfined
+            cmd.showExplainedFp
         );
     });
     taintwireCmd

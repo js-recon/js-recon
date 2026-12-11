@@ -11,7 +11,7 @@ import { listFilesRecursive, listJsFiles } from "../utility/listFiles.js";
 import { initTaintwireQueries } from "../analyze/helpers/initRules.js";
 import CONFIG from "../globalConfig.js";
 import type { EngineOutput } from "../analyze/helpers/outputHelper.js";
-import { explain, isConfined } from "./confined.js";
+import { explain, suppression } from "./confined.js";
 
 // Same per-file cap as map's taintwire resolvers: bigger files are vendor bundles that cost more than they find.
 const MAX_FILE_SIZE_BYTES = 8 * 1024 * 1024;
@@ -194,7 +194,8 @@ export const build = async (directory: string, output: string, limits: Limits = 
 /**
  * Run the .pgq rules at `queries` (default: the taintwire-queries pack, downloaded to ~/.js-recon) against `graphPath`, a PookieGraph (.pg) or a .tw of them; writes findings to
  * `output.json` (the analyze.json shape) and, when given, `output.sarif` (SARIF 2.1.0). A .tw's graphs are opened one at a time; a finding at the same place from a later graph is dropped.
- * With `suppressConfined`, a finding whose confinements make it safe for its rule (see confined.ts) is left out.
+ * Every finding is written, with `suppressed` / `suppressReason` (see confined.ts); a suppressed one is printed only
+ * with `showExplained`. In a .tw, an unsuppressed copy from a later graph replaces a suppressed one at the same place.
  */
 export const analyze = async (
     graphPath: string,
@@ -202,7 +203,7 @@ export const analyze = async (
     output: { json: string; sarif?: string },
     limits: Limits = {},
     disableQueriesVersionCheck = false,
-    suppressConfined = false
+    showExplained = false
 ) => {
     if (!fs.existsSync(graphPath) || !fs.statSync(graphPath).isFile()) {
         printMsg(MSG.Err, `[!] PookieGraph ${graphPath} does not exist`);
@@ -219,9 +220,8 @@ export const analyze = async (
     const byId = new Map(rules.map((r) => [r.id, r]));
     const out: object[] = []; // SARIF results
     const engineOut: EngineOutput[] = []; // the JSON findings, in the analyze.json shape
-    const seen = new Set<string>(); // findings of earlier graphs, by place
+    const seen = new Map<string, number>(); // findings of earlier graphs, by place: their index in engineOut and out
     const failed = new Set<string>();
-    let suppressed = 0;
     let cypherErrors: string[] = [];
     try {
         if (graphPath.endsWith(".tw")) {
@@ -253,7 +253,7 @@ export const analyze = async (
         printMsg(MSG.Header, `[i] Running ${rules.length} rule(s) from ${files.length} .pgq file(s) on ${graphPath}`);
         for (const [i, pg] of graphs.entries()) {
             const graph = await tw.PookieGraph.open(pg, { readOnly: true, parser: "babel", ...limits });
-            const here = new Set<string>();
+            const here = new Map<string, number>();
             try {
                 if (i === 0) {
                     cypherErrors = await tw.checkPgqCypher(graph, rules);
@@ -279,36 +279,42 @@ export const analyze = async (
                         f.source?.line,
                         f.source?.col,
                     ]);
-                    if (seen.has(key)) continue;
-                    // A suppressed finding records no key: another graph may hold the same location unconfined.
-                    if (suppressConfined && isConfined(f.ruleId, f.confinements)) {
-                        suppressed++;
-                        continue;
-                    }
-                    here.add(key);
+                    // another graph may hold the same place without the barrier: that copy replaces a suppressed one
+                    const prev = seen.get(key);
+                    if (prev !== undefined && (!engineOut[prev].suppressed || suppression(f).suppressed)) continue;
                     const r = byId.get(f.ruleId)!;
                     // prints the finding; its findingLocation is the sink position, flow and code
-                    const e = await toEngineOutput(graph, f, {
-                        ruleName: r.name,
-                        ruleType: "pgq",
-                        ruleDescription: r.description ?? r.message,
-                        ruleAuthor: r.author ?? "",
-                        ruleTech: ["all"],
-                    });
-                    engineOut.push(e);
-                    out.push(
-                        sarifResult(
-                            f,
-                            e.findingLocation.split("\n\n").slice(1).join("\n\n"),
-                            e.interceptors?.map((i) => i.code),
-                            e.confinements?.map((c) => c.code)
-                        )
+                    const e = await toEngineOutput(
+                        graph,
+                        f,
+                        {
+                            ruleName: r.name,
+                            ruleType: "pgq",
+                            ruleDescription: r.description ?? r.message,
+                            ruleAuthor: r.author ?? "",
+                            ruleTech: ["all"],
+                        },
+                        showExplained
                     );
+                    const sr = sarifResult(
+                        f,
+                        e.findingLocation.split("\n\n").slice(1).join("\n\n"),
+                        e.interceptors?.map((i) => i.code),
+                        e.confinements?.map((c) => c.code)
+                    );
+                    if (prev !== undefined) {
+                        engineOut[prev] = e;
+                        out[prev] = sr;
+                    } else {
+                        here.set(key, engineOut.length);
+                        engineOut.push(e);
+                        out.push(sr);
+                    }
                 }
             } finally {
                 await graph.close();
             }
-            here.forEach((k) => seen.add(k));
+            here.forEach((n, k) => seen.set(k, n));
             if (dir) fs.rmSync(pg, { force: true }); // free its disk as we go
         }
     } finally {
@@ -317,7 +323,14 @@ export const analyze = async (
     for (const e of cypherErrors) printMsg(MSG.Err, `[!] ${e}`);
     if (cypherErrors.length) process.exit(40);
     printMsg(MSG.Run, `[✓] ${out.length} finding(s)`);
-    if (suppressed) printMsg(MSG.Info, `[i] Left out ${suppressed} confined finding(s) (--suppress-confined)`);
+    const explained = engineOut.filter((e) => e.suppressed).length;
+    if (explained)
+        printMsg(
+            MSG.Info,
+            showExplained
+                ? `[i] ${explained} of them explained by an interceptor or confinement (suppressed: true)`
+                : `[i] ${explained} finding(s) explained by an interceptor or confinement hidden (--show-explained-fp to show)`
+        );
     const sarif = {
         $schema: "https://json.schemastore.org/sarif-2.1.0.json",
         version: "2.1.0",
@@ -385,8 +398,10 @@ export const sarifResult = (f: PgqFinding, code: string, codes: string[] = [], c
         line: i.line,
         column: i.col + 1,
         ...(code !== undefined && { code }),
+        ...((i as { barrier?: string }).barrier && { barrier: (i as { barrier?: string }).barrier }),
     });
     const label = (i: PgqInterceptor) => (i.kind === "check" ? `check: ${i.text}` : `${i.kind}, ${i.text}`);
+    const sup = suppression(f);
     return {
         ruleId: f.ruleId,
         level: SARIF_LEVEL[f.severity] ?? "warning",
@@ -424,6 +439,10 @@ export const sarifResult = (f: PgqFinding, code: string, codes: string[] = [], c
                     ],
                 },
             ],
+        }),
+        // SARIF's own field: viewers treat the result as accepted-suppressed, and the reason is its justification
+        ...(sup.suppressed && {
+            suppressions: [{ kind: "external", status: "accepted", justification: sup.suppressReason }],
         }),
         properties: {
             severity: f.severity,
