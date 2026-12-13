@@ -94,7 +94,7 @@ describe("taintwire build / analyze / validate", { timeout: 120000 }, () => {
         }
     });
 
-    it("writes a finding a barrier row explains, marked suppressed, and prints it only with showExplained", async (ctx) => {
+    it("writes a finding a barrier row explains, marked suppressed, and prints it only with showExplained", async () => {
         const dir = tmp();
         const js = path.join(dir, "js");
         const q = path.join(dir, "q");
@@ -125,8 +125,7 @@ RETURN k.id AS id, 'sanitizer' AS kind, 'number: Number' AS text, 'the value bec
             err.mockClear();
             await analyze(pg, q, { json, sarif });
             const [f] = JSON.parse(fs.readFileSync(json, "utf-8"));
-            // shortcut: the npm pin drops the barrier column (taintwire < 0.2.0-alpha.9); runs on a local engine build
-            if (f.interceptors[0].barrier === undefined) return ctx.skip();
+            expect(f.interceptors[0].barrier).toBe("the value becomes a number");
             expect(f).toMatchObject({
                 suppressed: true,
                 suppressReason: "interceptor sanitizer: the value becomes a number",
