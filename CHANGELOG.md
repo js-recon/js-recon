@@ -1,5 +1,22 @@
 # Change Log
 
+## 2.1.0-alpha.10 - 2026-12-13
+
+### Security
+
+- Override `css-what` to 8.1.0 to address `GHSA-4x64-245j-54h4`, `GHSA-2xp8-p559-r942` and `GHSA-9j36-46c5-8qff` (stack overflow on deeply nested selectors) in the `cheerio` dependency tree.
+
+### Added
+
+- `taintwire analyze --show-explained-fp` prints findings that the query pack explains as safe. By default, a finding with an interceptor or confinement row that the pack declares a `barrier` is hidden from the console, and a count line says how many were hidden. (`taintwire`)
+- Every taintwire finding in `taintwire.json`, `analyze.json` and SARIF has `suppressed` and, when suppressed, `suppressReason`. SARIF results also carry native `suppressions`. Findings from `analyze`/`run --analyze-taintwire` (YAML rules) are never suppressed. (`analyze`, `run`, `taintwire`)
+
+### Changed
+
+- Removed `taintwire analyze --suppress-confined`. The query pack now decides which interceptor and confinement rows are a barrier (taintwire-queries `lib/barriers.pgq`, v0.2.2 or later), in place of the confinement table built into js-recon. Interceptors can now be barriers too, and the `explanation` reports `barrier` for both sides. (`taintwire`)
+- In a `.tw`, a finding reported without a barrier by a later unit replaces a suppressed copy at the same place. (`taintwire`)
+- Use taintwire 0.2.0-alpha.9: annotation rows may return a `barrier`, query results are cached within a run, and flow searches stop at the rule's `maxHops`. (`analyze`, `run`, `taintwire`)
+
 ## 2.1.0-alpha.9 - 2026-12-04
 
 ### Fixed

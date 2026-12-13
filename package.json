@@ -1,6 +1,6 @@
 {
     "name": "@js-recon/js-recon",
-    "version": "2.1.0-alpha.9",
+    "version": "2.1.0-alpha.10",
     "description": "JS Recon Tool",
     "files": [
         "build/",
@@ -38,7 +38,7 @@
         "@babel/parser": "8.0.7",
         "@babel/traverse": "8.0.7",
         "@babel/types": "8.0.6",
-        "@js-recon/taintwire": "0.2.0-alpha.8",
+        "@js-recon/taintwire": "0.2.0-alpha.9",
         "@modelcontextprotocol/sdk": "1.32.1",
         "@shriyanss/cli-print-img": "1.1.1",
         "@shriyanss/cs-mast": "0.1.8",
@@ -90,7 +90,8 @@
         "zod": "$zod",
         "cross-spawn": "7.1.2",
         "tar": "8.1.0",
-        "cmake-js": "file:vendor/cmake-js"
+        "cmake-js": "file:vendor/cmake-js",
+        "css-what": "8.1.0"
     },
     "repository": {
         "type": "git",

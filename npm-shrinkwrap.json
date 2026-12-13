@@ -1,12 +1,12 @@
 {
     "name": "@js-recon/js-recon",
-    "version": "2.1.0-alpha.9",
+    "version": "2.1.0-alpha.10",
     "lockfileVersion": 3,
     "requires": true,
     "packages": {
         "": {
             "name": "@js-recon/js-recon",
-            "version": "2.1.0-alpha.9",
+            "version": "2.1.0-alpha.10",
             "bundleDependencies": ["cmake-js", "@js-recon/taintwire", "fs-extra"],
             "hasInstallScript": true,
             "license": "MIT",
@@ -17,7 +17,7 @@
                 "@babel/parser": "8.0.7",
                 "@babel/traverse": "8.0.7",
                 "@babel/types": "8.0.6",
-                "@js-recon/taintwire": "0.2.0-alpha.8",
+                "@js-recon/taintwire": "0.2.0-alpha.9",
                 "@modelcontextprotocol/sdk": "1.32.1",
                 "@shriyanss/cli-print-img": "1.1.1",
                 "@shriyanss/cs-mast": "0.1.8",
@@ -1661,9 +1661,9 @@
             }
         },
         "node_modules/@js-recon/taintwire": {
-            "version": "0.2.0-alpha.8",
-            "resolved": "https://registry.npmjs.org/@js-recon/taintwire/-/taintwire-0.2.0-alpha.8.tgz",
-            "integrity": "sha512-ZbUNUd60KP1ndGXoCRwB58kjr0XLGioasKogNCRSp50R9u+IE/ycfTOr6rhaL65sJTf/F+aJog+RcIoD3gjw1Q==",
+            "version": "0.2.0-alpha.9",
+            "resolved": "https://registry.npmjs.org/@js-recon/taintwire/-/taintwire-0.2.0-alpha.9.tgz",
+            "integrity": "sha512-lfIq0IVZvonKzj67aDzxDwtwpRKzfo+qm11OmA9fvhY88oxTq5kHKfHb6Kmbf6pGEQxsSca/khUg1UvSKo4mhQ==",
             "inBundle": true,
             "license": "MIT",
             "dependencies": {
@@ -3793,14 +3793,15 @@
             }
         },
         "node_modules/css-what": {
-            "version": "6.2.2",
-            "resolved": "https://registry.npmjs.org/css-what/-/css-what-6.2.2.tgz",
-            "integrity": "sha512-u/O3vwbptzhMs3L1fQE82ZSLHQQfto5gyZzwteVIEyeaY5Fc7R4dapF/BvRoSYFeqfBk4m0V1Vafq5Pjv25wvA==",
+            "version": "8.1.0",
+            "resolved": "https://registry.npmjs.org/css-what/-/css-what-8.1.0.tgz",
+            "integrity": "sha512-P7VMq265N8+Qgb8o6dPpyGgq4oPa8kLaLKOadQva5Tk+JwPALXRh9TIqN3U4moxXJIUFrMFbgqg9D54FuWpGgQ==",
             "license": "BSD-2-Clause",
             "engines": {
-                "node": ">= 6"
+                "node": ">=20.19.0"
             },
             "funding": {
+                "type": "github",
                 "url": "https://github.com/sponsors/fb55"
             }
         },
