@@ -18,13 +18,16 @@ export interface EngineOutput {
     confinements?: EngineInterceptor[];
     /** taintwire: the reasoning each mechanism gives about whether the finding is safe, kept apart. */
     explanation?: EngineExplanation;
+    /** taintwire: an interceptor or confinement row is a barrier, as the query pack declares; hidden from the console by default. */
+    suppressed?: boolean;
+    /** taintwire: the barrier rows, when suppressed. */
+    suppressReason?: string;
 }
 
 /** Interceptors and confinements explain a finding separately; a side is present only when the finding has rows of it. */
 export interface EngineExplanation {
-    /** No interceptor policy yet, so `barrier` is always null. */
-    interceptors?: { barrier: null; kinds: string[]; reason: string };
-    /** `barrier`: a confinement makes the finding safe for its rule (what `--suppress-confined` leaves out). */
+    /** `barrier`: one of the side's rows fully restricts the value at the sink, as the query pack declares; `reason` says which and why. */
+    interceptors?: { barrier: boolean; kinds: string[]; reason: string };
     confinements?: { barrier: boolean; kinds: string[]; reason: string };
 }
 
@@ -34,6 +37,8 @@ export interface EngineInterceptor {
     text: string;
     location: string; // file:line:col
     code: string;
+    /** Why the row fully restricts the value, when the query pack declares it a barrier. */
+    barrier?: string;
 }
 
 /**

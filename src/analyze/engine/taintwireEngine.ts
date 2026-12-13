@@ -4,7 +4,7 @@ import { Chunks } from "../../utility/interfaces.js";
 import { EngineInterceptor, EngineOutput } from "../helpers/outputHelper.js";
 import { GraphUnit, withLinkedUnits } from "../../map/taintwire/apiCalls.js";
 import { printMsg, MSG } from "../../utility/printMsg.js";
-import { explain } from "../../taintwire/confined.js";
+import { explain, suppression } from "../../taintwire/confined.js";
 import { getTaintwireIncludeVendor } from "../../utility/globals.js";
 
 // Characters of the sink expression kept in findingLocation.
@@ -40,28 +40,48 @@ export const isVendorChunk = (code: string): boolean => {
 /** Rule metadata for an EngineOutput. */
 export type FindingMeta = Pick<EngineOutput, "ruleName" | "ruleType" | "ruleDescription" | "ruleAuthor" | "ruleTech">;
 
+/** An annotation row as taintwire returns it; `barrier` needs taintwire 0.2.0-alpha.9 or later, older ones leave it out. */
+type Row = PgqInterceptor & { barrier?: string };
+
 /**
  * Print a runPgq finding and turn it into an EngineOutput: the rule's own message (its diagnostic), and the location
- * plus up to 300 characters of the sink's code. The console line names the rule and the chunk.
+ * plus up to 300 characters of the sink's code. The console line names the rule and the chunk. A finding the query
+ * pack explains as safe (`suppressed`, see confined.ts) is printed only with `showExplained`, marked as such.
  */
-export const toEngineOutput = async (graph: PookieGraph, f: PgqFinding, meta: FindingMeta): Promise<EngineOutput> => {
+export const toEngineOutput = async (
+    graph: PookieGraph,
+    f: PgqFinding,
+    meta: FindingMeta,
+    showExplained = true
+): Promise<EngineOutput> => {
     const at = (x: PgqLocation) => `${x.file}:${x.line}:${x.col}`;
     const message = `[+] "${meta.ruleName}" found in chunk ${f.file}`;
     const code = (await graph.code(f.id)).slice(0, MAX_CODE);
     const via = f.source ? ` <- ${at(f.source)} (${f.hops} hops)` : "";
-    printMsg(SEVERITY_MSG[f.severity], message);
-    printMsg(MSG.Plain, `${at(f)}${via}\n${code}`);
-    const withCode = async (rows: PgqInterceptor[] = []): Promise<EngineInterceptor[]> => {
+    const sup = suppression(f);
+    const print = !sup.suppressed || showExplained;
+    if (print) {
+        printMsg(SEVERITY_MSG[f.severity], message);
+        printMsg(MSG.Plain, `${at(f)}${via}\n${code}`);
+        if (sup.suppressed) printMsg(MSG.Info, `[i] suppressed: true, ${sup.suppressReason}`);
+    }
+    const withCode = async (rows: Row[] = []): Promise<EngineInterceptor[]> => {
         const out: EngineInterceptor[] = [];
         for (const i of rows) {
             const src = (await graph.code(i.id)).replace(/\s+/g, " ").slice(0, MAX_CODE);
-            out.push({ kind: i.kind, text: i.text, location: at(i), code: src });
+            out.push({
+                kind: i.kind,
+                text: i.text,
+                location: at(i),
+                code: src,
+                ...(i.barrier && { barrier: i.barrier }),
+            });
         }
         return out;
     };
     const interceptors = await withCode(f.interceptors);
     const confinements = await withCode(f.confinements);
-    if (interceptors.length) {
+    if (print && interceptors.length) {
         // guards (if/ternary/and-or/early-exit) carry the polarity; the checks below them describe their parts
         const lines = interceptors.map((i) =>
             i.kind === "check"
@@ -70,7 +90,7 @@ export const toEngineOutput = async (graph: PookieGraph, f: PgqFinding, meta: Fi
         );
         printMsg(MSG.Info, `[i] Conditions before the sink:\n${lines.join("\n")}`);
     }
-    if (confinements.length) {
+    if (print && confinements.length) {
         const lines = confinements.map((c) => `    ${c.location} ${c.kind}, ${c.text}: ${c.code}`);
         printMsg(MSG.Info, `[i] Where the value lands in the sink:\n${lines.join("\n")}`);
     }
@@ -83,6 +103,7 @@ export const toEngineOutput = async (graph: PookieGraph, f: PgqFinding, meta: Fi
         ...(interceptors.length ? { interceptors } : {}),
         ...(confinements.length ? { confinements } : {}),
         ...(interceptors.length + confinements.length > 0 && { explanation: explain(f) }),
+        ...sup,
     };
 };
 
