@@ -1,4 +1,4 @@
-FROM ghcr.io/puppeteer/puppeteer:25.13.0
+FROM ghcr.io/puppeteer/puppeteer:26.2.0
 
 WORKDIR /home/pptruser
 # Pin HOME so path resolution (Puppeteer's Chrome cache, ~/.js-recon rules cache, etc.)
