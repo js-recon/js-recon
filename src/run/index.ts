@@ -5,7 +5,7 @@ import map from "../map/index.js";
 import * as globalsUtil from "../utility/globals.js";
 import * as fs from "fs";
 import lazyLoad from "../lazyLoad/index.js";
-import { resolveRetireOutputPath, runRetireJs } from "../lazyLoad/retireJs.js";
+import { RETIRE_JS_FORMATS, resolveRetireOutputPath, runRetireJs } from "../lazyLoad/retireJs.js";
 import chalk from "chalk";
 import CONFIG from "../globalConfig.js";
 import analyze from "../analyze/index.js";
@@ -1029,7 +1029,9 @@ export default async (cmd: any): Promise<void> => {
         throw new Error(
             "--retire-js cannot be combined with --cache-only: Retire.js may fetch its vulnerability database"
         );
-    if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(cmd.retireJsOutput, ".", true);
+    const retireFormat = cmd.retireJsFormat;
+    const retireOutput = cmd.retireJsOutput ?? `retire.${RETIRE_JS_FORMATS[retireFormat]}`;
+    if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(retireOutput, ".", true);
     configureProxy(cmd);
     if (getOxylabsFallbackConfiguration().enabled) globalsUtil.setUseProxy(false);
     // Snapshot the originally-configured proxy state so `processUrl`'s --proxy-waf-fallback check
@@ -1086,8 +1088,8 @@ export default async (cmd: any): Promise<void> => {
                     runCommand._excludeMethods ?? []
                 );
                 if (cmd.retireJs && !shouldSkipTarget()) {
-                    const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, ".", false);
-                    await runRetireJs(runCommand.output, reportPath);
+                    const reportPath = resolveRetireOutputPath(retireOutput, ".", false);
+                    await runRetireJs(runCommand.output, reportPath, retireFormat);
                     printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
                 }
                 if (cmd.webStatsDashboard) dashboardState.markCompleted(resolvedTargets.targets[0]);
@@ -1147,8 +1149,8 @@ export default async (cmd: any): Promise<void> => {
                             runCommand._excludeMethods ?? []
                         );
                         if (cmd.retireJs && !shouldSkipTarget()) {
-                            const reportPath = resolveRetireOutputPath(cmd.retireJsOutput, thisTargetDir, true);
-                            await runRetireJs(thisTargetDir, reportPath);
+                            const reportPath = resolveRetireOutputPath(retireOutput, thisTargetDir, true);
+                            await runRetireJs(thisTargetDir, reportPath, retireFormat);
                             printMsg(MSG.Run, `[+] Retire.js report written to ${reportPath}`);
                         }
                         if (cmd.webStatsDashboard) {

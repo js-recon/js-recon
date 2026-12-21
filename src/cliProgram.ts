@@ -1,7 +1,8 @@
-import { Command, Argument } from "commander";
+import { Command, Argument, Option } from "commander";
 import chalk from "chalk";
 import lazyLoad from "./lazyLoad/index.js";
 import { FRAMEWORK_METHODS, VALID_METHODS } from "./lazyLoad/methodFilter.js";
+import { RETIRE_JS_FORMATS } from "./lazyLoad/retireJs.js";
 import endpoints from "./endpoints/index.js";
 import CONFIG from "./globalConfig.js";
 import strings from "./strings/index.js";
@@ -785,7 +786,12 @@ export function buildProgram(): Command {
         .command("run")
         .description("Run all modules")
         .option("--retire-js", "Scan downloaded JavaScript for known vulnerable libraries", false)
-        .option("--retire-js-output <path>", "Retire.js text report path", "retire.txt")
+        .addOption(
+            new Option("--retire-js-format <format>", "Retire.js report format")
+                .choices(Object.keys(RETIRE_JS_FORMATS))
+                .default("json")
+        )
+        .option("--retire-js-output <path>", "Retire.js report path (default: retire.<ext> for the chosen format)")
         .option(
             "-u, --url <url/list/file>",
             "Target URL, comma-separated URLs, or target file; may be repeated",

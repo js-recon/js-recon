@@ -6,6 +6,19 @@ import path from "node:path";
 
 const require = createRequire(import.meta.url);
 
+// Retire.js output formats (`--outputformat`) and the extension of the default report file for each.
+export const RETIRE_JS_FORMATS: Record<string, string> = {
+    text: "txt",
+    json: "json",
+    jsonsimple: "json",
+    cyclonedx: "xml",
+    cyclonedxJSON: "json",
+    cyclonedxJSON1_6: "json",
+    cyclonedxJSON1_6_VEX: "json",
+    cyclonedxJSON1_7: "json",
+    cyclonedxJSON1_7_VEX: "json",
+};
+
 export const resolveRetireOutputPath = (output: string, workingDir: string, isBatch: boolean): string => {
     if (!output.trim()) throw new Error("Retire.js output path cannot be empty");
     if (isBatch && path.isAbsolute(output)) throw new Error("Retire.js output path must be relative in batch mode");
@@ -21,7 +34,7 @@ export const resolveRetireOutputPath = (output: string, workingDir: string, isBa
     return result;
 };
 
-export const runRetireJs = async (downloadDir: string, outputPath: string): Promise<void> => {
+export const runRetireJs = async (downloadDir: string, outputPath: string, format: string = "json"): Promise<void> => {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     const temporary = path.join(path.dirname(outputPath), `.retire-${randomUUID()}.tmp`);
     try {
@@ -34,7 +47,7 @@ export const runRetireJs = async (downloadDir: string, outputPath: string): Prom
                     "--path",
                     downloadDir,
                     "--outputformat",
-                    "text",
+                    format,
                     "--outputpath",
                     temporary,
                     "--ext",
