@@ -51,6 +51,8 @@ describe("npm package contents", () => {
                 "output/target/script.js",
                 "mapped.json",
                 "retire.txt",
+                "retire.json",
+                "retire.xml",
                 "report.html",
                 "run.log",
                 "unrelated-local-file.txt",
