@@ -1,5 +1,20 @@
 # Change Log
 
+## 2.1.0-alpha.11 - 2026-12-21
+
+### Security
+
+- Update the locked `semver` to 7.8.6 to address `GHSA-rfgr-cjwv-66j6` (ReDoS in range parsing), and the development-only `vite` to 8.4.5 to address `GHSA-p4f5-76q4-ffq7`.
+
+### Added
+
+- `run --retire-js-format <format>` picks the Retire.js report format: `json` (default), `jsonsimple`, `text`, `cyclonedx` (XML), `cyclonedxJSON`, `cyclonedxJSON1_6`, `cyclonedxJSON1_6_VEX`, `cyclonedxJSON1_7` or `cyclonedxJSON1_7_VEX`. (`run`)
+
+### Changed
+
+- The Retire.js report is now JSON by default. Without `--retire-js-output`, the report is written to `retire.json`, `retire.txt` or `retire.xml` to match the format. Use `--retire-js-format text` for the previous text report. (`run`)
+- Use taintwire 0.2.0-alpha.10: a function that returns one of its parameters unchanged or a falsy value records `returnsParamOrFalsy`, so queries can follow values through such helpers. (`analyze`, `run`, `taintwire`)
+
 ## 2.1.0-alpha.10 - 2026-12-13
 
 ### Security

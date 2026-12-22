@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock("node:child_process", () => ({ spawn }));
 
-import { resolveRetireOutputPath, runRetireJs } from "../../lazyLoad/retireJs.js";
+import { RETIRE_JS_FORMATS, resolveRetireOutputPath, runRetireJs } from "../../lazyLoad/retireJs.js";
 
 const directories: string[] = [];
 const tempDir = () => {
@@ -44,6 +44,14 @@ describe("Retire.js report paths", () => {
     });
 });
 
+describe("Retire.js formats", () => {
+    it("maps formats to report extensions", () => {
+        expect(RETIRE_JS_FORMATS.json).toBe("json");
+        expect(RETIRE_JS_FORMATS.text).toBe("txt");
+        expect(RETIRE_JS_FORMATS.cyclonedx).toBe("xml");
+    });
+});
+
 describe("Retire.js invocation", () => {
     it("scans both JS extensions and treats findings as successful", async () => {
         const dir = tempDir();
@@ -57,7 +65,7 @@ describe("Retire.js invocation", () => {
             return child;
         });
 
-        await expect(runRetireJs(dir, report)).resolves.toBeUndefined();
+        await expect(runRetireJs(dir, report, "text")).resolves.toBeUndefined();
         expect(spawn).toHaveBeenCalledOnce();
         const [executable, args] = spawn.mock.calls[0];
         expect(executable).toBe(process.execPath);
@@ -74,8 +82,24 @@ describe("Retire.js invocation", () => {
                 "0",
             ])
         );
+        expect(args[args.indexOf("--outputformat") + 1]).toBe("text");
         expect(args[args.indexOf("--outputpath") + 1]).not.toBe(report);
         expect(fs.readFileSync(report, "utf8")).toContain("jquery");
+    });
+
+    it("asks Retire.js for JSON by default", async () => {
+        const dir = tempDir();
+        spawn.mockImplementationOnce((_executable, args: string[]) => {
+            const child = new EventEmitter();
+            queueMicrotask(() => {
+                fs.writeFileSync(args[args.indexOf("--outputpath") + 1], "{}");
+                child.emit("close", 0);
+            });
+            return child;
+        });
+        await runRetireJs(dir, path.join(dir, "retire.json"));
+        const [, args] = spawn.mock.calls[0];
+        expect(args[args.indexOf("--outputformat") + 1]).toBe("json");
     });
 
     it("rejects scanner failure and missing output", async () => {
