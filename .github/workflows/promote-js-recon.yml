@@ -13,9 +13,20 @@ on:
         description: "Published npm version to promote (e.g. 1.4.1-alpha.6, no leading v)"
         required: true
         type: string
+      targets:
+        # Homebrew installs with a 24 h minimum release age, so it may need to run later than the GHCR image.
+        description: "What to promote: all, ghcr (GHCR image) or homebrew (tap formula)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - ghcr
+          - homebrew
 
 jobs:
   update-homebrew-tap:
+    if: inputs.targets != 'ghcr'
     runs-on: ubuntu-latest
     environment: homebrew-publish
     permissions:
@@ -80,6 +91,7 @@ jobs:
           FORMULA: ${{ steps.formula.outputs.formula }}
 
   publish-ghcr:
+    if: inputs.targets != 'homebrew'
     runs-on: ubuntu-latest
     permissions:
       contents: read
