@@ -91,7 +91,10 @@
         "cross-spawn": "7.1.2",
         "tar": "8.1.0",
         "cmake-js": "file:vendor/cmake-js",
-        "css-what": "8.1.0"
+        "css-what": "8.1.0",
+        "parse5@7": "8.1.1",
+        "parse5-htmlparser2-tree-adapter@7": "8.0.2",
+        "parse5-parser-stream@7": "8.1.1"
     },
     "repository": {
         "type": "git",

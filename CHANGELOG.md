@@ -5,6 +5,7 @@
 ### Security
 
 - Update the locked `semver` to 7.8.6 to address `GHSA-rfgr-cjwv-66j6` (ReDoS in range parsing), and the development-only `vite` to 8.4.5 to address `GHSA-p4f5-76q4-ffq7`.
+- Override `parse5` to 8.1.1 (with `parse5-htmlparser2-tree-adapter` 8.0.2 and `parse5-parser-stream` 8.1.1) to address `GHSA-wp8c-jm64-5g84` (denial of service through incorrect low-surrogate pairing) in the `cheerio` dependency tree.
 
 ### Added
 
