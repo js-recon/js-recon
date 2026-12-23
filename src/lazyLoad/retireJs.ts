@@ -19,9 +19,14 @@ export const RETIRE_JS_FORMATS: Record<string, string> = {
     cyclonedxJSON1_7_VEX: "json",
 };
 
-export const resolveRetireOutputPath = (output: string, workingDir: string, isBatch: boolean): string => {
-    if (!output.trim()) throw new Error("Retire.js output path cannot be empty");
-    if (isBatch && path.isAbsolute(output)) throw new Error("Retire.js output path must be relative in batch mode");
+export const resolveRetireOutputPath = (
+    output: string,
+    workingDir: string,
+    isBatch: boolean,
+    label: string = "Retire.js"
+): string => {
+    if (!output.trim()) throw new Error(`${label} output path cannot be empty`);
+    if (isBatch && path.isAbsolute(output)) throw new Error(`${label} output path must be relative in batch mode`);
     const root = path.resolve(workingDir);
     const result = path.resolve(root, output);
     const relative = path.relative(root, result);
@@ -29,7 +34,7 @@ export const resolveRetireOutputPath = (output: string, workingDir: string, isBa
         isBatch &&
         (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
     ) {
-        throw new Error("Retire.js output path must stay inside the target directory in batch mode");
+        throw new Error(`${label} output path must stay inside the target directory in batch mode`);
     }
     return result;
 };

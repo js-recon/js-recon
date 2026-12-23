@@ -12,6 +12,7 @@ import { EngineOutput, generateEngineOutput } from "./helpers/outputHelper.js";
 import { printMsg, MSG } from "../utility/printMsg.js";
 import { getAnalyzeTaintwire } from "../utility/globals.js";
 import { listFilesRecursive } from "../utility/listFiles.js";
+import { FindingsOutput, writeFindings } from "../taintwire/index.js";
 
 const availableTechs = {
     next: "Next.js",
@@ -37,6 +38,7 @@ const availableTechs = {
  * @param disableRulesVersionCheck - Skip the GitHub rules version check and use cached rules as-is
  * @param determineCompatibleVersion - Whether to report the compatible js_recon_version/js_recon_max_version for each rule
  * @param applyCompatibleVersions - Whether to rewrite rule files with the compatible versions
+ * @param taintwireOutput - Files to also write the taintwire findings to, on their own (only with --analyze-taintwire)
  * @returns Promise that resolves when analysis is complete
  */
 const analyze = async (
@@ -49,7 +51,8 @@ const analyze = async (
     outputFile: string,
     disableRulesVersionCheck: boolean = false,
     determineCompatibleVersion: boolean = false,
-    applyCompatibleVersions: boolean = false
+    applyCompatibleVersions: boolean = false,
+    taintwireOutput?: FindingsOutput
 ) => {
     printMsg(MSG.Header, `[i] Loading analyze module...`);
 
@@ -162,17 +165,21 @@ const analyze = async (
     }
 
     let failedTaintwireRules: string[] = [];
+    let taintwireFindings: EngineOutput[] = [];
+    let taintwireSarif: object[] = [];
     if (taintwireRules.length > 0 && mappedJsonData) {
         if (getAnalyzeTaintwire()) {
             // dynamic import: the native graph database loads only when taintwire rules run
             const { default: taintwireEngine } = await import("./engine/taintwireEngine.js");
             // rewrite the output after each rule, so a run that is killed or times out keeps what it found
             const others = [...ruleFindings];
-            const { findings, failedRules } = await taintwireEngine(taintwireRules, mappedJsonData, (sofar) =>
+            const { findings, sarif, failedRules } = await taintwireEngine(taintwireRules, mappedJsonData, (sofar) =>
                 fs.writeFileSync(outputFile, JSON.stringify(others.concat(sofar), null, 2))
             );
             for (const finding of findings) ruleFindings.push(finding);
             failedTaintwireRules = failedRules;
+            taintwireFindings = findings;
+            taintwireSarif = sarif;
         } else {
             printMsg(
                 MSG.Info,
@@ -183,6 +190,9 @@ const analyze = async (
 
     // generate the engine output
     generateEngineOutput(outputFile, ruleFindings);
+    // also without findings or taintwire rules, so a file of an earlier run is never taken for this one's
+    if (taintwireOutput && getAnalyzeTaintwire())
+        writeFindings(taintwireOutput, taintwireRules, taintwireFindings, taintwireSarif);
 
     // The findings of the other rules are written; the exit code tells a caller this analysis is incomplete.
     // exitCode, not exit(): run keeps going to the report step and exits with it.

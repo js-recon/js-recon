@@ -200,7 +200,7 @@ export const build = async (directory: string, output: string, limits: Limits = 
 export const analyze = async (
     graphPath: string,
     queries: string | undefined,
-    output: { json: string; sarif?: string },
+    output: FindingsOutput,
     limits: Limits = {},
     disableQueriesVersionCheck = false,
     showExplained = false
@@ -296,12 +296,7 @@ export const analyze = async (
                         },
                         showExplained
                     );
-                    const sr = sarifResult(
-                        f,
-                        e.findingLocation.split("\n\n").slice(1).join("\n\n"),
-                        e.interceptors?.map((i) => i.code),
-                        e.confinements?.map((c) => c.code)
-                    );
+                    const sr = toSarifResult(f, e);
                     if (prev !== undefined) {
                         engineOut[prev] = e;
                         out[prev] = sr;
@@ -331,36 +326,7 @@ export const analyze = async (
                 ? `[i] ${explained} of them explained by an interceptor or confinement (suppressed: true)`
                 : `[i] ${explained} finding(s) explained by an interceptor or confinement hidden (--show-explained-fp to show)`
         );
-    const sarif = {
-        $schema: "https://json.schemastore.org/sarif-2.1.0.json",
-        version: "2.1.0",
-        runs: [
-            {
-                tool: {
-                    driver: {
-                        name: "js-recon taintwire",
-                        version: CONFIG.version,
-                        informationUri: CONFIG.github,
-                        rules: rules.map((r) => ({
-                            id: r.id,
-                            name: r.name,
-                            shortDescription: { text: r.name },
-                            fullDescription: { text: r.description ?? r.message },
-                            defaultConfiguration: { level: SARIF_LEVEL[r.severity] ?? "warning" },
-                            properties: { severity: r.severity, ...(r.author && { author: r.author }) },
-                        })),
-                    },
-                },
-                results: out,
-            },
-        ],
-    };
-    fs.writeFileSync(output.json, JSON.stringify(engineOut, null, 2));
-    printMsg(MSG.Run, `[✓] Written to ${output.json}`);
-    if (output.sarif) {
-        fs.writeFileSync(output.sarif, JSON.stringify(sarif, null, 2));
-        printMsg(MSG.Run, `[✓] Written to ${output.sarif}`);
-    }
+    writeFindings(output, rules, engineOut, out);
     // the findings of the other rules are written; 41 tells a caller they are incomplete
     if (failed.size) process.exitCode = 41;
 };
@@ -452,6 +418,58 @@ export const sarifResult = (f: PgqFinding, code: string, codes: string[] = [], c
             ...(its.length + cns.length > 0 && { explanation: explain(f) }),
         },
     };
+};
+
+/** sarifResult() of a finding and its EngineOutput, which holds the code of the sink and of each annotation row. */
+export const toSarifResult = (f: PgqFinding, e: EngineOutput) =>
+    sarifResult(
+        f,
+        e.findingLocation.split("\n\n").slice(1).join("\n\n"),
+        e.interceptors?.map((i) => i.code),
+        e.confinements?.map((c) => c.code)
+    );
+
+/** Where taintwire findings go: `json` in the analyze.json shape and, when given, `sarif` (SARIF 2.1.0). */
+export type FindingsOutput = { json: string; sarif?: string };
+
+/** Write `findings` to `output.json` and, when given, `results` (the same findings as SARIF) to `output.sarif`. */
+export const writeFindings = (
+    output: FindingsOutput,
+    rules: { id: string; name: string; severity: string; description?: string; message?: string; author?: string }[],
+    findings: EngineOutput[],
+    results: object[]
+) => {
+    const write = (file: string, data: unknown) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(data, null, 2));
+        printMsg(MSG.Run, `[✓] Written to ${file}`);
+    };
+    write(output.json, findings);
+    if (!output.sarif) return;
+    write(output.sarif, {
+        $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+        version: "2.1.0",
+        runs: [
+            {
+                tool: {
+                    driver: {
+                        name: "js-recon taintwire",
+                        version: CONFIG.version,
+                        informationUri: CONFIG.github,
+                        rules: rules.map((r) => ({
+                            id: r.id,
+                            name: r.name,
+                            shortDescription: { text: r.name },
+                            fullDescription: { text: r.description ?? r.message },
+                            defaultConfiguration: { level: SARIF_LEVEL[r.severity] ?? "warning" },
+                            properties: { severity: r.severity, ...(r.author && { author: r.author }) },
+                        })),
+                    },
+                },
+                results,
+            },
+        ],
+    });
 };
 
 /** Evaluate, validate and compile the .pgq files at `queries`; exits 40 on any problem. */

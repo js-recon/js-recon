@@ -894,6 +894,15 @@ export function buildProgram(): Command {
             "Also run taintwire rules on known vendor library files in the analyze step; slow, skipped by default",
             false
         )
+        .option(
+            "--taintwire-output-json <file>",
+            "File for the taintwire findings of the analyze step, in the analyze.json format (with --analyze-taintwire)",
+            "taintwire.json"
+        )
+        .option(
+            "--taintwire-output-sarif <file>",
+            "Also write the taintwire findings of the analyze step to this SARIF 2.1.0 file (with --analyze-taintwire)"
+        )
         .option("--timeout <timeout>", "Request timeout in ms", "30000")
         .option("-k, --insecure", "Disable SSL certificate verification", false)
         .option("--no-sandbox", "Disable browser sandbox")

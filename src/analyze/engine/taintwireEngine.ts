@@ -5,6 +5,7 @@ import { EngineInterceptor, EngineOutput } from "../helpers/outputHelper.js";
 import { GraphUnit, withLinkedUnits } from "../../map/taintwire/apiCalls.js";
 import { printMsg, MSG } from "../../utility/printMsg.js";
 import { explain, suppression } from "../../taintwire/confined.js";
+import { toSarifResult } from "../../taintwire/index.js";
 import { getTaintwireIncludeVendor } from "../../utility/globals.js";
 
 // Characters of the sink expression kept in findingLocation.
@@ -144,9 +145,10 @@ export const toPgRule = (rule: Rule): PGRule => {
     };
 };
 
-/** Findings of a taintwire run, and the ids of the rules that failed (their findings are missing). */
+/** Findings of a taintwire run (`sarif`: the same ones as SARIF results), and the ids of the rules that failed (their findings are missing). */
 export interface TaintwireRunResult {
     findings: EngineOutput[];
+    sarif: object[];
     failedRules: string[];
 }
 
@@ -161,32 +163,34 @@ export const runTaintwireRules = async (
 ): Promise<TaintwireRunResult> => {
     const { runPgq } = await import("@js-recon/taintwire");
     const out: EngineOutput[] = [];
+    const sarif: object[] = [];
     const failedRules: string[] = [];
     for (const [i, r] of rules.entries()) {
         const start = Date.now();
         const { findings, errors } = await runPgq(graph, [toPgRule(r)]);
         for (const e of errors) printMsg(MSG.Err, `[!] taintwire rule ${e.ruleId} failed: ${e.message}`);
-        const run: TaintwireRunResult = { findings: [], failedRules: errors.map((e) => e.ruleId) };
+        const run: TaintwireRunResult = { findings: [], sarif: [], failedRules: errors.map((e) => e.ruleId) };
         for (const f of findings) {
-            run.findings.push(
-                await toEngineOutput(graph, f, {
-                    ruleName: r.name,
-                    ruleType: r.type,
-                    ruleDescription: r.description,
-                    ruleAuthor: r.author,
-                    ruleTech: r.tech,
-                })
-            );
+            const e = await toEngineOutput(graph, f, {
+                ruleName: r.name,
+                ruleType: r.type,
+                ruleDescription: r.description,
+                ruleAuthor: r.author,
+                ruleTech: r.tech,
+            });
+            run.findings.push(e);
+            run.sarif.push(toSarifResult(f, e));
         }
         printMsg(
             MSG.Plain,
             `[i]   rule ${i + 1}/${rules.length} ${r.id}: ${run.findings.length} finding(s) in ${((Date.now() - start) / 1000).toFixed(1)}s`
         );
         for (const f of run.findings) out.push(f);
+        for (const s of run.sarif) sarif.push(s);
         for (const id of run.failedRules) failedRules.push(id);
         onRule?.(run);
     }
-    return { findings: out, failedRules };
+    return { findings: out, sarif, failedRules };
 };
 
 /**
@@ -218,19 +222,21 @@ const taintwireEngine = async (
     );
 
     const findings: EngineOutput[] = [];
+    const sarif: object[] = [];
     const failed = new Set<string>();
-    if (active.length === 0) return { findings, failedRules: [] };
+    if (active.length === 0) return { findings, sarif, failedRules: [] };
     const units: GraphUnit[] = loaded.map((c) => ({ name: c.id, size: c.code.length, code: () => c.code }));
     const start = Date.now();
     await withLinkedUnits(units, async (graph) => {
         printMsg(MSG.Plain, `[i]   loaded in ${((Date.now() - start) / 1000).toFixed(1)}s`);
         await runTaintwireRules(graph, active, (run) => {
             for (const f of run.findings) findings.push(f);
+            for (const s of run.sarif) sarif.push(s);
             for (const id of run.failedRules) failed.add(id);
             onProgress?.(findings);
         });
     });
-    return { findings, failedRules: [...failed] };
+    return { findings, sarif, failedRules: [...failed] };
 };
 
 export default taintwireEngine;

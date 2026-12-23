@@ -9,6 +9,7 @@ import { RETIRE_JS_FORMATS, resolveRetireOutputPath, runRetireJs } from "../lazy
 import chalk from "chalk";
 import CONFIG from "../globalConfig.js";
 import analyze from "../analyze/index.js";
+import type { FindingsOutput } from "../taintwire/index.js";
 import report from "../report/index.js";
 import refactor from "../refactor/index.js";
 import initGlobalReportDb from "../report/utility/initGlobalReportDb.js";
@@ -78,6 +79,16 @@ const runOptionalRefactor = async (refactorPromise: Promise<unknown>): Promise<b
     return true;
 };
 
+/** The --taintwire-output-json/-sarif paths for one target, by the same rules as --retire-js-output. */
+const resolveTaintwireOutput = (cmd: any, workingDir: string, isBatch: boolean): FindingsOutput | undefined => {
+    if (!cmd.analyzeTaintwire) return undefined;
+    const resolve = (file: string) => resolveRetireOutputPath(file, workingDir, isBatch, "Taintwire");
+    return {
+        json: resolve(cmd.taintwireOutputJson),
+        sarif: cmd.taintwireOutputSarif === undefined ? undefined : resolve(cmd.taintwireOutputSarif),
+    };
+};
+
 /**
  * Processes a single URL through the entire js-recon analysis pipeline.
  *
@@ -106,6 +117,7 @@ const processUrl = async (
     excludeMethods: string[] = []
 ): Promise<void> => {
     const targetHost = new URL(url).host;
+    const taintwireOutput = resolveTaintwireOutput(cmd, workingDir, isBatch);
     globalsUtil.setTargetUrl(url);
 
     printMsg(MSG.Run, `[+] Starting analysis for ${url}...`);
@@ -286,7 +298,8 @@ const processUrl = async (
                 analyzeFile,
                 !!cmd.disableRulesVersionCheck,
                 false,
-                false
+                false,
+                taintwireOutput
             ),
             getSkipStepPromise(),
         ]);
@@ -410,7 +423,8 @@ const processUrl = async (
                 analyzeFile,
                 !!cmd.disableRulesVersionCheck,
                 false,
-                false
+                false,
+                taintwireOutput
             ),
             getSkipStepPromise(),
         ]);
@@ -510,7 +524,8 @@ const processUrl = async (
                 analyzeFile,
                 !!cmd.disableRulesVersionCheck,
                 false,
-                false
+                false,
+                taintwireOutput
             ),
             getSkipStepPromise(),
         ]);
@@ -608,7 +623,8 @@ const processUrl = async (
                 analyzeFile,
                 !!cmd.disableRulesVersionCheck,
                 false,
-                false
+                false,
+                taintwireOutput
             ),
             getSkipStepPromise(),
         ]);
@@ -697,7 +713,8 @@ const processUrl = async (
                 analyzeFile,
                 !!cmd.disableRulesVersionCheck,
                 false,
-                false
+                false,
+                taintwireOutput
             ),
             getSkipStepPromise(),
         ]);
@@ -931,7 +948,8 @@ const processUrl = async (
             analyzeFile,
             !!cmd.disableRulesVersionCheck,
             false,
-            false
+            false,
+            taintwireOutput
         ),
         getSkipStepPromise(),
     ]);
@@ -1032,6 +1050,7 @@ export default async (cmd: any): Promise<void> => {
     const retireFormat = cmd.retireJsFormat;
     const retireOutput = cmd.retireJsOutput ?? `retire.${RETIRE_JS_FORMATS[retireFormat]}`;
     if (cmd.retireJs && resolvedTargets.isBatch) resolveRetireOutputPath(retireOutput, ".", true);
+    resolveTaintwireOutput(cmd, ".", resolvedTargets.isBatch); // fail on a bad path before any request
     configureProxy(cmd);
     if (getOxylabsFallbackConfiguration().enabled) globalsUtil.setUseProxy(false);
     // Snapshot the originally-configured proxy state so `processUrl`'s --proxy-waf-fallback check
