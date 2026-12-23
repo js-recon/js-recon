@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased
+
+### Added
+
+- `run --taintwire-output-json <file>` (default `taintwire.json`) and `run --taintwire-output-sarif <file>` write the taintwire findings of `--analyze-taintwire` to their own files, as JSON in the `analyze.json` format and, when asked, as SARIF 2.1.0. `analyze.json` still has every finding. With several targets, the paths are relative to each target's directory. (`run`)
+
 ## 2.1.0-alpha.11 - 2026-12-21
 
 ### Security
