@@ -1779,11 +1779,14 @@ export const makeResolver = (g: FlowGraph) => {
 
     /** The ending that a test around `x.slice(0, -1)` asks of `x`: `x.endsWith("/") ? …`, `x[x.length - 1] === "/" && …`. */
     const endingOf = (n: FlowNode): string | undefined => {
-        const d = kid(kid(n, "callee"), "object")?.decl;
-        for (let x = n; d && x.parent && !isFn(x.parent); x = x.parent) {
+        const text = kid(kid(n, "callee"), "object");
+        // the same variable, or the same field (`this.url`)
+        const same = (x: FlowNode | undefined): boolean =>
+            !!x && !!text && (text.decl ? x.decl === text.decl : x.type === text.type && g.code(x) === g.code(text));
+        for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
             const t = x.key === "alternate" || x.parent.operator === "||" ? undefined : guardOf(x);
             const f = t?.type === "CallExpression" ? kid(t, "callee") : undefined;
-            if (f && kid(f, "object")?.decl === d && keyName(f) === "endsWith")
+            if (f && same(kid(f, "object")) && keyName(f) === "endsWith")
                 return literalString(ev(kids(t, "arguments")[0]));
             const [l, r] = t && /^===?$/.test(t.operator ?? "") ? [kid(t, "left"), kid(t, "right")] : [];
             const [ch, at] = l?.type === "StringLiteral" ? [l, r] : [r, l];
@@ -1791,7 +1794,7 @@ export const makeResolver = (g: FlowGraph) => {
                 ch?.type === "StringLiteral" &&
                 at?.type === "MemberExpression" &&
                 at.computed &&
-                kid(at, "object")?.decl === d
+                same(kid(at, "object"))
             )
                 return ch.value ?? undefined;
         }
@@ -1978,7 +1981,7 @@ export const makeResolver = (g: FlowGraph) => {
                     const [from, to] = ns.map((x) => (x?.k === "num" ? x.n : NaN));
                     // `x.endsWith("/") ? x.slice(0, -1) : x` doesn't cut a text that ends otherwise
                     const ending = from === 0 && to < 0 ? endingOf(n) : undefined;
-                    if (ending?.length === -to && !s.slice(to).includes("\uE001") && !s.endsWith(ending)) return [];
+                    if (ending?.length === -to && !s.slice(to).includes("\uE001") && !s.endsWith(ending)) return [recv];
                     if (!known && key === "slice" && from >= 0 && from <= s.indexOf(OPEN) && (!args[1] || to < 0)) {
                         const keep = s.lastIndexOf("\uE001") + 1;
                         return [str(s.slice(from, args[1] ? Math.max(keep, s.length + to) : undefined))];
