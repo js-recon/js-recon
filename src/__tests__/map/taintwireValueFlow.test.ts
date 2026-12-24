@@ -521,6 +521,41 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["POST https://w.example.org/api/upload"]);
     });
 
+    it("leaves out the callers that never reach a request, unless none does", () => {
+        expect(
+            reqs(`
+            function get(e, m) { if (m) return fetch("/post/" + e, { method: "POST" }); return fetch("/any/" + e); }
+            get("a"); get("b", {});
+            function off(e, m) { if (m) fetch("/flag/" + e); } off("c");`)
+        ).toEqual(["GET /any/a", "GET /flag/c", "POST /post/b"]);
+        // next-auth: only a server-side request makes it a POST
+        const got = callsOf(`
+            function data(e, t) { return run.apply(this, arguments); }
+            function run() { return (run = wrap(R.mark(function t(e, r) { var i, u, a, f, h, v = arguments; return R.wrap(function (t) { for (;;) switch ((t.prev = t.next)) { case 0:
+                return ((u = (i = v.length > 2 && void 0 !== v[2] ? v[2] : {}).ctx), (f = void 0 === (a = i.req) ? null == u ? void 0 : u.req : a),
+                    (h = { headers: {} }), null != f && f.body && ((h.body = JSON.stringify(f.body)), (h.method = "POST")), fetch("/auth/" + e, h)); } }, t); }))).apply(this, arguments); }
+            data("providers", S);`);
+        expect(got.map((c) => `${c.method} ${c.urls} ${c.body}`)).toEqual(["GET /auth/providers "]);
+    });
+
+    it("fills printf-style paths and compiled `x?.id`", () => {
+        expect(
+            reqs(`
+            const fmt = (e, ...t) => { let r = 0; return e.replace(/%s/g, () => encodeURIComponent(t[r++])); };
+            fetch(fmt("/1/push/%s", s));
+            function own(e) { return fetch("/by-owner/".concat(null == e ? void 0 : e.id)); } own(null);`)
+        ).toEqual(["GET /1/push/[arg]", "GET /by-owner/[var e.id]"]);
+    });
+
+    it("doesn't take a cache or JSON.stringify({url}) for a client", () => {
+        expect(
+            reqs(`
+            C.prototype.set = function (t, e) { this.lru.remove(t), this.lru.put(t, { data: e }); }; C.prototype.clear = function () { this.lru.removeAll(); };
+            function C(n) { this.lru = make(n); } const c = new C(9); c.set("/api/v2", 1);
+            function save(e, t) { localStorage[k] = JSON.stringify({ url: e, data: t }); } save("/entries", 1);`)
+        ).toEqual([]);
+    });
+
     it("copes with a condition on a value that depends on the condition", () => {
         const got = reqs(
             `function f(a) { var b = c ? a : "/x", c = b ? a : "/y"; if (c) fetch("/api" + b); } f("/z");`

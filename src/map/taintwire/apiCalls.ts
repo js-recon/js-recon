@@ -432,7 +432,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             x.file === obj.file &&
             root(x).decl === at.decl &&
             (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj));
-        return ["has", "set", "clear", "keys", "entries", "getAll", "append"].some((k) =>
+        return ["has", "set", "clear", "keys", "entries", "getAll", "append", "removeAll", "peek"].some((k) =>
             r.callsNamed(k).some((d) => same(kid(kid(d, "callee"), "object")!))
         );
     };
@@ -552,6 +552,9 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                     : undefined;
             if (!c || done.has(c) || explained.has(c)) continue;
             const name = r.calleeName(c) ?? "";
+            const on = kid(kid(c, "callee"), "object");
+            if (on?.type === "Identifier" && !on.decl && /^(?:JSON|Object|console|Reflect|Promise)$/.test(on.name!))
+                continue;
             if (VERBS.includes(name.toLowerCase()) && kid(c, "callee")?.type === "MemberExpression") continue; // above
             if (!strong && !/^(?:request|ajax)$/.test(name)) continue;
             emit(c, "config", "known", () => {

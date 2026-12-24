@@ -190,6 +190,11 @@ const cross = (parts: string[][]): Val[] => {
 };
 /** One operand of a concatenation: what it may be, and its expression when it isn't literal text. */
 type Part = { vs: string[]; n?: FlowNode };
+/** `x?.id` compiled: `x == null ? void 0 : x.id`. */
+const optional = (n: FlowNode): boolean =>
+    n.type === "ConditionalExpression" &&
+    kid(n, "consequent")?.operator === "void" &&
+    kid(n, "alternate")?.type === "MemberExpression";
 /**
  * cross() for concatenated operands, where a variable that may be "" can't be a whole path segment: `/users/${id}/posts`
  * with `useState("")` isn't requested as `/users//posts`, but once `id` is set. `after` is the text that follows.
@@ -214,11 +219,12 @@ const joined = (parts: Part[], after: () => string[] = () => []): Val[] =>
             // at the end, `cond ? "/" + id : ""` is a choice, but a variable is an id that isn't set yet
             if (
                 !inside &&
-                (next.some((x) => x && !/^[?#]/.test(x)) || !/^(?:Identifier|MemberExpression)$/.test(n.type))
+                (next.some((x) => x && !/^[?#]/.test(x)) ||
+                    (!/^(?:Identifier|MemberExpression)$/.test(n.type) && !optional(n)))
             )
                 return vs;
             const set = vs.filter((x) => x !== "");
-            return set.length ? set : [hole(`var ${labelOf(n)}`)];
+            return set.length ? set : [hole(`var ${labelOf(optional(n) ? kid(n, "alternate")! : n)}`)];
         })
     );
 const texts = (vs: Val[]): string[] => [...new Set(vs.map(textOf))];
@@ -440,6 +446,11 @@ export const makeResolver = (g: FlowGraph) => {
             p = p.parent;
         return p;
     };
+    /** The function whose `arguments` the expression is, also through `var args = arguments`. */
+    const argumentsOf = (n: FlowNode | undefined): FlowNode | undefined => {
+        const x = n?.type === "Identifier" && n.decl?.from.length === 1 ? n.decl.from[0] : n;
+        return x?.type === "Identifier" && x.name === "arguments" && !x.decl ? thisScope(x) : undefined;
+    };
     const thisOf = (n: FlowNode, e?: Env): Val[] => {
         const f = thisScope(n);
         if (!f) return [{ k: "unk", label: "var this" }];
@@ -556,6 +567,14 @@ export const makeResolver = (g: FlowGraph) => {
     };
 
     // ---- conditions ------------------------------------------------------------------------------------------------
+    const constant = (x: FlowNode | undefined): Val | undefined =>
+        x &&
+        (/^(?:String|Numeric|Boolean|Null)Literal$/.test(x.type) ||
+            (x.type === "UnaryExpression" && x.operator === "void"))
+            ? ev(x)[0]
+            : x?.type === "Identifier" && x.name === "undefined" && !x.decl
+              ? NIL
+              : undefined;
     /** The parameter `n` reads (`arguments[1]` too), what the caller passed for it, [NIL] when nothing. */
     const passed = (n: FlowNode | undefined, e?: Env, depth = 0): Val[] | undefined => {
         if (!n || depth > 6) return undefined;
@@ -592,10 +611,8 @@ export const makeResolver = (g: FlowGraph) => {
             if (key === undefined) return undefined;
             const own = obj.type === "Identifier" && obj.decl?.from[0]?.type === "ObjectExpression";
             if (own && memberWrites.get(key)?.some((w) => w.obj.decl === obj.decl)) return undefined;
-            if (obj.type === "Identifier" && obj.name === "arguments" && !obj.decl) {
-                const fn = /^\d+$/.test(key) ? thisScope(n) : undefined;
-                return fn && from(fn, Number(key));
-            }
+            const args = argumentsOf(obj);
+            if (args) return /^\d+$/.test(key) ? from(args, Number(key)) : undefined;
             const next = passed(obj, e, depth + 1)?.map((v) => propOrNil(v, key));
             return next && !next.some((x) => !x) ? next.flatMap((x) => x!) : undefined;
         }
@@ -608,6 +625,8 @@ export const makeResolver = (g: FlowGraph) => {
             choosing--;
             return t === undefined ? undefined : passed(kid(n, t ? "consequent" : "alternate"), e, depth + 1);
         }
+        const fixed = constant(n);
+        if (fixed) return [fixed];
         if (n.type !== "Identifier" || !n.decl) return undefined;
         const slot = slotOf(n.decl);
         const dflt = defaultOf(n.decl)[0];
@@ -679,21 +698,12 @@ export const makeResolver = (g: FlowGraph) => {
             keyName(l) === "length" &&
             r?.type === "NumericLiteral"
         ) {
-            const o = kid(l, "object");
-            const fn = o?.type === "Identifier" && o.name === "arguments" && !o.decl ? thisScope(t) : undefined;
+            const fn = argumentsOf(kid(l, "object"));
             const frame = fn && frameOf(fn, e);
             if (fn && !frame) need.add(fn);
             return frame ? frame.arg(Number(r.value)) !== undefined : undefined;
         }
         if (!/^[!=]==?$/.test(t.operator ?? "")) return undefined;
-        const constant = (x: FlowNode | undefined): Val | undefined =>
-            x &&
-            (/^(?:String|Numeric|Boolean|Null)Literal$/.test(x.type) ||
-                (x.type === "UnaryExpression" && x.operator === "void"))
-                ? ev(x, e)[0]
-                : x?.type === "Identifier" && x.name === "undefined" && !x.decl
-                  ? NIL
-                  : undefined;
         const [value, to] = constant(l) ? [r, constant(l)] : [l, constant(r)];
         const vs = to && passed(value, e);
         if (!vs) return undefined;
@@ -706,11 +716,19 @@ export const makeResolver = (g: FlowGraph) => {
         );
         return same === undefined ? same : t.operator!.startsWith("=") ? same : !same;
     };
+    const exits = (n: FlowNode | undefined): boolean =>
+        /^(?:Return|Throw)Statement$/.test(n?.type ?? "") ||
+        (n?.type === "BlockStatement" && exits(last(kids(n, "body"))));
     /** Whether the code around `n`, up to its function, lets it run when `given` runs; undefined when that isn't known. */
     const runs = (n: FlowNode, e?: Env, given?: FlowNode): boolean | undefined => {
         let sure: boolean | undefined = true;
         for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
             const p = x.parent;
+            // `if (id) return a(); return b();`
+            if (p.type === "BlockStatement" && x.key === "body" && !given)
+                for (const s of kids(p, "body").slice(0, x.idx))
+                    if (s.type === "IfStatement" && exits(kid(s, "consequent")) && holds(kid(s, "test"), e))
+                        return false;
             const test =
                 p.type === "LogicalExpression" && x.key === "right" ? kid(p, "left")
                 : (p.type === "IfStatement" || p.type === "ConditionalExpression") && x.key !== "test" ? kid(p, "test")
@@ -1492,6 +1510,9 @@ export const makeResolver = (g: FlowGraph) => {
                     const to = args[1] && !isFn(args[1]) ? texts(a(1)) : [];
                     const from =
                         args[0]?.type === "RegExpLiteral" ? regex(args[0]) : args[0] ? literalString(a(0)) : undefined;
+                    // format("/push/%s", name)
+                    if (from instanceof RegExp && isFn(args[1]))
+                        return [str(s.replace(from, (m) => (/^(?:%[a-z]|\{\d*\})$/.test(m) ? hole("arg") : m)))];
                     if (from === undefined || !to.length || from === "") return [recv];
                     return to.map((t) =>
                         str(
@@ -1519,6 +1540,11 @@ export const makeResolver = (g: FlowGraph) => {
                 case "trimStart":
                 case "trimEnd":
                     return known ? [str(s[key]())] : [recv];
+                case "indexOf":
+                case "lastIndexOf": {
+                    const of = literalString(a(0));
+                    return known && of !== undefined && args.length === 1 ? [{ k: "num", n: s[key](of) }] : undefined;
+                }
                 case "slice":
                 case "substring":
                 case "substr": {
@@ -2116,8 +2142,10 @@ export const makeResolver = (g: FlowGraph) => {
         };
         const todo: Ctx[] = [{ binds: new Map(), via: [] }];
         const start = total;
-        let runs = 0;
-        const enough = () => runs >= MAX_CONTEXTS || total - start >= STEPS_PER_REQUEST;
+        let tried = 0;
+        const idle: { value: T; ctx: Ctx }[] = []; // contexts in which `if (id) return fetch(...)` isn't reached
+        let taken = false;
+        const enough = () => tried >= MAX_CONTEXTS || total - start >= STEPS_PER_REQUEST;
         while (todo.length && total - start < 2 * STEPS_PER_REQUEST) {
             const ctx = todo.shift()!;
             binds = ctx.binds;
@@ -2152,18 +2180,30 @@ export const makeResolver = (g: FlowGraph) => {
             if (!next) {
                 binds = ctx.binds;
                 ctxMemo = new Map();
-                take(r.value, ctx.via);
+                if (ctx.via.length && quiet(() => [site, ...ctx.via].some((c) => c && runs(c) === false)))
+                    idle.push({ value: r.value, ctx });
+                else {
+                    take(r.value, ctx.via);
+                    taken = true;
+                }
                 continue;
             }
             for (const s of next.sites)
                 for (const up of closuresAt(next.fn, s)) {
-                    if (++runs > MAX_CONTEXTS) break;
+                    if (++tried > MAX_CONTEXTS) break;
                     const b = new Map(ctx.binds).set(next.fn, bound(next.fn, s));
                     for (let x = up; x; x = x.up) if (!b.has(x.fn)) b.set(x.fn, x);
                     const given = s.given ? [...(ctx.given ?? []), s.given] : ctx.given;
                     todo.push({ binds: b, via: [...ctx.via, s.call], given });
                 }
         }
+        // reached by none of the callers found: still a request the app has
+        if (!taken)
+            for (const { value, ctx } of idle) {
+                binds = ctx.binds;
+                ctxMemo = new Map();
+                take(value, ctx.via);
+            }
         if (enough()) partial++;
         binds = new Map();
         ctxMemo = new Map();
