@@ -768,15 +768,26 @@ export const makeResolver = (g: FlowGraph) => {
         return ev(kid(m, "value"), e);
     };
     /** What `v.key` may be; empty when `v` is known not to have it. */
-    const prop = (v: Val, key: string, depth = 0, seen?: Map<Val, Val[]>): Val[] => {
+    const prop = (v: Val, key: string, depth = 0, seen: Map<unknown, Val[]> = new Map()): Val[] => {
         if (depth > 12) return [];
-        // merged objects nest (a reducer's state holds its earlier states), so lookups in them count as work too
         if (stack === 0 && depth === 0) steps = 0;
-        total++;
+        const nests =
+            v.k === "merge" || (v.k === "obj" && kids(v.node, "properties").some((p) => p.type === "SpreadElement"));
+        if (!nests) return propOf(v, key, depth, seen);
+        // these nest (a reducer's state holds its earlier states): each is looked into once, and counts as work
+        const id = v.k === "obj" ? `${v.node.id}|${v.env?.id ?? 0}` : v;
+        const known = seen.get(id);
+        if (known) return known;
         if (++steps > STEPS_PER_VALUE) {
             cut();
             return [{ k: "unk", label: `MemberExpression -> ${key}` }];
         }
+        seen.set(id, []);
+        const got = propOf(v, key, depth, seen);
+        seen.set(id, got);
+        return got;
+    };
+    const propOf = (v: Val, key: string, depth: number, seen: Map<unknown, Val[]>): Val[] => {
         switch (v.k) {
             case "obj": {
                 const ps = kids(v.node, "properties");
@@ -788,7 +799,9 @@ export const makeResolver = (g: FlowGraph) => {
                         const got = vs.flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1, seen)));
                         if (got.length)
                             return uniqBy(
-                                vs.some((x) => x.k === "unk") ? [...got, ...propRest(ps, i, key, v.env, depth)] : got
+                                vs.some((x) => x.k === "unk")
+                                    ? [...got, ...propRest(ps, i, key, v.env, depth, seen)]
+                                    : got
                             );
                         if (vs.some((x) => x.k === "unk"))
                             vague ??= {
@@ -805,20 +818,13 @@ export const makeResolver = (g: FlowGraph) => {
                 return w.length ? w : vague ? [vague] : [];
             }
             case "merge": {
-                seen ??= new Map();
-                if (seen.has(v)) return seen.get(v)!;
-                seen.set(v, []);
                 let vague: Val[] = [];
                 for (let i = v.layers.length - 1; i >= 0; i--) {
                     const got = uniqBy(v.layers[i].flatMap((x) => prop(x, key, depth + 1, seen)));
                     const sure = got.filter((x) => x.k !== "unk" && x.k !== "nil");
-                    if (sure.length) {
-                        seen.set(v, sure);
-                        return sure;
-                    }
+                    if (sure.length) return sure;
                     if (!vague.length) vague = got;
                 }
-                seen.set(v, vague);
                 return vague;
             }
             case "rec": {
@@ -878,11 +884,18 @@ export const makeResolver = (g: FlowGraph) => {
         }
     };
     /** `key` in the properties before index `end` of an object literal, for a spread that may not define it. */
-    const propRest = (ps: FlowNode[], end: number, key: string, e: Env | undefined, depth: number): Val[] => {
+    const propRest = (
+        ps: FlowNode[],
+        end: number,
+        key: string,
+        e: Env | undefined,
+        depth: number,
+        seen: Map<unknown, Val[]>
+    ): Val[] => {
         for (let i = end - 1; i >= 0; i--) {
             const got =
                 ps[i].type === "SpreadElement"
-                    ? ev(kid(ps[i], "argument"), e).flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1)))
+                    ? ev(kid(ps[i], "argument"), e).flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1, seen)))
                     : (member(ps[i], key, e) ?? []);
             if (got.length) return got;
         }
