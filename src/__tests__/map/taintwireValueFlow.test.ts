@@ -757,6 +757,18 @@ describe("taintwire request hosts and ids", () => {
         expect(field.filter((r) => r.includes("h.example"))).toEqual(["GET https://h.example/api/v1/runs"]);
     });
 
+    it("joins each of several hosts by its own ending", () => {
+        expect(
+            reqs(`
+            const hosts = { dev: "http://dev.example", prod: "https://h.example/" };
+            function ends(e = "") { return e.endsWith("/"); }
+            function cut(e = "") { return (ends(e) ? e.slice(0, -1) : e) || "/"; }
+            function add(e = "") { return e.endsWith("/") ? e : e + "/"; }
+            function join(e, ...r) { let o = e || ""; for (const t of r) if (o) { o = add(o) + t.replace(/^\\//, ""); } else o = t; return o; }
+            const a = (env) => fetch(join(cut(hosts[env]), "/x")); a(z.env);`)
+        ).toEqual(["GET http://dev.example/x", "GET https://h.example/x"]);
+    });
+
     it("applies successive writes to one URL in order", () => {
         expect(
             reqs(`

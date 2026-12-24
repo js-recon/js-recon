@@ -831,6 +831,35 @@ export const makeResolver = (g: FlowGraph) => {
             })
         );
     };
+    /** `x` of a test `x.endsWith("/")` or `ends(x)`, where `ends` is a function that only returns such a test. */
+    const textTested = (t: FlowNode | undefined, e?: Env, depth = 0): FlowNode | undefined => {
+        if (t?.type === "UnaryExpression") return textTested(kid(t, "argument"), e, depth);
+        const f = t?.type === "CallExpression" ? kid(t, "callee") : undefined;
+        if (!f || depth > 2) return undefined;
+        const x = kid(f, "object");
+        if (x) return x.decl && /^(?:startsWith|endsWith|includes)$/.test(keyName(f) ?? "") ? x : undefined;
+        const [fn, more] = ev(f, e);
+        const rs = fn?.k === "fn" && !more ? returnsOf(fn.node) : [];
+        const d = rs.length === 1 ? textTested(rs[0], undefined, depth + 1)?.decl : undefined;
+        const root = d ? slotOf(d)?.root : undefined;
+        const arg = root?.key === "params" ? kids(t, "arguments")[root.idx] : undefined;
+        return arg?.type === "Identifier" && arg.decl ? arg : undefined;
+    };
+    /** What the arms of `a ? b : c` that can run give. */
+    const arms = (n: FlowNode, e?: Env, t = holds(kid(n, "test"), e)): Val[] => [
+        ...(t === false ? [] : ev(kid(n, "consequent"), e)),
+        ...(t === true ? [] : ev(kid(n, "alternate"), e)),
+    ];
+    /** `x.endsWith("/") ? x : x + "/"` of several texts: each takes the arm of its own ending. */
+    const byText = (n: FlowNode, e?: Env): Val[] | undefined => {
+        const x = textTested(kid(n, "test"), e);
+        if (!x || varWrites.has(x.decl!)) return undefined;
+        const vs = ev(x, e);
+        if (vs.length < 2 || vs.length > 8 || !vs.some((v) => v.k === "str")) return undefined;
+        const one = (v: Val) =>
+            assuming(assumed, () => arms(n, e), new Map(following).set(x.decl!, { vs: [v], loop: n, e }));
+        return uniqBy(vs.flatMap(one));
+    };
     const decide = (t: FlowNode, e?: Env): boolean | undefined => {
         const [l, r] = [kid(t, "left"), kid(t, "right")];
         if (t.type === "UnaryExpression" && t.operator === "!") {
@@ -2199,10 +2228,7 @@ export const makeResolver = (g: FlowGraph) => {
             }
             case "ConditionalExpression": {
                 const t = holds(kid(n, "test"), e);
-                return [
-                    ...(t === false ? [] : ev(kid(n, "consequent"), e)),
-                    ...(t === true ? [] : ev(kid(n, "alternate"), e)),
-                ];
+                return (t === undefined ? byText(n, e) : undefined) ?? arms(n, e, t);
             }
             case "LogicalExpression": {
                 // `opts.name || "x"` of options that are known not to have a name
