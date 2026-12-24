@@ -545,6 +545,10 @@ export interface OpenapiOutputItem {
         [key: string]: string;
     };
     body: string;
+    /** The body's media type, when the code shows it (FormData, URLSearchParams, JSON.stringify). */
+    bodyType?: string;
+    /** Query parameters given apart from the URL (axios `params`, jQuery GET `data`). */
+    query?: Record<string, unknown>;
     chunkId: string;
     functionFile: string;
     functionFileLine: number;

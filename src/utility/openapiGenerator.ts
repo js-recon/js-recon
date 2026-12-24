@@ -1,34 +1,30 @@
 import { OpenapiOutputItem } from "./globals.js";
 import { Chunks } from "./interfaces.js";
 import * as globalsUtil from "./globals.js";
-import replacePlaceholders from "./replaceUrlPlaceholders.js";
-import { printMsg, MSG } from "./printMsg.js";
+import replacePlaceholders, { splitServer } from "./replaceUrlPlaceholders.js";
+
+export interface Schema {
+    type: string;
+    example?: any;
+    nullable?: boolean;
+    items?: Schema | Record<string, never>;
+    properties?: { [key: string]: Schema };
+    /** The value wasn't resolved: `example` is a placeholder, and the type is a guess. */
+    "x-unresolved"?: true;
+}
 
 export interface Parameter {
     name: string;
     in: "query" | "header" | "path" | "cookie";
     description?: string;
     required?: boolean;
-    schema: {
-        type: string;
-        example?: any;
-        nullable?: boolean;
-    };
+    schema: Schema;
 }
 
 export interface RequestBody {
     content: {
         [mediaType: string]: {
-            schema: {
-                type: string;
-                properties?: {
-                    [key: string]: {
-                        type: string;
-                        example: any;
-                        nullable?: boolean;
-                    };
-                };
-            };
+            schema: Schema;
             example?: any;
         };
     };
@@ -36,6 +32,12 @@ export interface RequestBody {
 
 export interface Response {
     description: string;
+}
+
+export interface Server {
+    url: string;
+    description?: string;
+    variables?: { [name: string]: { default: string; description?: string } };
 }
 
 export interface OperationObject {
@@ -47,6 +49,8 @@ export interface OperationObject {
     parameters?: Parameter[];
     requestBody?: RequestBody;
     tags?: string[];
+    servers?: Server[];
+    security?: { [scheme: string]: string[] }[];
     [key: string]: any; // allows x- extension fields
 }
 
@@ -68,6 +72,7 @@ export interface OpenAPISpec {
     paths: {
         [path: string]: PathItemObject;
     };
+    components?: { securitySchemes: { [name: string]: { type: string; scheme: string } } };
 }
 
 /**
@@ -123,6 +128,38 @@ export const getOpenApiType = (value: any): string => {
     return "string"; // Fallback for other types
 };
 
+const isPlaceholder = (value: any): boolean => typeof value === "string" && /^(?:\[[^\][]+\]|\{[^{}]+\})$/.test(value);
+
+const schemaOf = (value: any, depth = 0): Schema => {
+    const schema: Schema = { type: getOpenApiType(value) };
+    // OpenAPI requires `items`; `{}` means any
+    if (schema.type === "array")
+        schema.items = Array.isArray(value) && value.length > 0 && depth < 8 ? schemaOf(value[0], depth + 1) : {};
+    else if (value && typeof value === "object" && depth < 8)
+        schema.properties = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, schemaOf(v, depth + 1)]));
+    if (depth === 0 || value === null || typeof value !== "object") schema.example = value;
+    if (value === null) schema.nullable = true;
+    if (isPlaceholder(value)) schema["x-unresolved"] = true;
+    return schema;
+};
+
+const serverOf = (url: string): Server => {
+    const names = [...url.matchAll(/\{([^{}]+)\}/g)].map((m) => m[1]);
+    if (names.length === 0) return { url };
+    const variables = Object.fromEntries(
+        names.map((n) => [n, { default: n, description: "Not resolved from the code" }])
+    );
+    return { url, variables };
+};
+
+const originOf = (url: string): string | undefined => {
+    try {
+        return new URL(url).origin;
+    } catch {
+        return undefined;
+    }
+};
+
 /**
  * Generates an OpenAPI v3 spec based on the given OpenAPI output items.
  *
@@ -154,17 +191,11 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
     const callsiteCounts = new Map<string, number>();
 
     for (const item of items) {
-        let rawItemPath = typeof item.path === "string" ? replacePlaceholders(item.path) : "";
-        try {
-            if (rawItemPath.startsWith("http://") || rawItemPath.startsWith("https://")) {
-                // URL() percent-encodes the `{param}` placeholders replacePlaceholders just produced.
-                rawItemPath = new URL(rawItemPath).pathname.replace(/%7B/gi, "{").replace(/%7D/gi, "}");
-            }
-        } catch {}
-        const pathKeyBeforeQuery = rawItemPath.split("?")[0];
-        const basePathKey = replacePlaceholders(
-            pathKeyBeforeQuery.startsWith("/") ? pathKeyBeforeQuery : `/${pathKeyBeforeQuery}`
+        const { server, path: urlPath } = splitServer(
+            replacePlaceholders(typeof item.path === "string" ? item.path : "")
         );
+        const [pathOnly, queryString = ""] = urlPath.split("#")[0].split(/\?([\s\S]*)/);
+        const basePathKey = pathOnly.startsWith("/") ? pathOnly : `/${pathOnly}`;
         const VALID_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "trace"]);
         const rawMethod = typeof item.method === "string" ? item.method.toLowerCase() : "";
         const methodIsValid = VALID_METHODS.has(rawMethod);
@@ -186,21 +217,12 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
             continue;
         }
 
-        const parameters: Parameter[] = Object.entries(item.headers || {}).map(([name, value]): Parameter => {
-            const schema: Parameter["schema"] = {
-                type: getOpenApiType(value),
-                example: value,
-            };
-            if (value === null) {
-                schema.nullable = true;
-            }
-            return {
-                name,
-                in: "header",
-                required: true, // Assuming headers found are required for the call to succeed as intended
-                schema,
-            };
-        });
+        const parameters: Parameter[] = Object.entries(item.headers || {}).map(([name, value]): Parameter => ({
+            name,
+            in: "header",
+            required: true, // Assuming headers found are required for the call to succeed as intended
+            schema: schemaOf(value),
+        }));
 
         // Extract path parameters. The negative lookbehind/lookahead avoids
         // matching the inner braces of a `{{var}}` collection-level placeholder
@@ -218,26 +240,13 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
             }
         }
 
-        // Extract query parameters
-        try {
-            const url = new URL(replacePlaceholders(item.path), "http://dummybase");
-            const queryParams = url.searchParams;
-
-            queryParams.forEach((value, name) => {
-                parameters.push({
-                    name: name,
-                    in: "query",
-                    required: false, // Or determine based on logic
-                    schema: { type: "string", example: value },
-                });
-            });
-        } catch (_e) {
-            // unparseable placeholder URLs
-            printMsg(
-                MSG.Err,
-                `[!] Failed to parse: ${item.path} as URL for query parameter extraction, skipping query params.`
-            );
-        }
+        // Query parameters, from the URL and from the call's options. A query that isn't resolved at all (`?{qs}`) has no names.
+        const query = new Map<string, unknown>(
+            [...new URLSearchParams(queryString)].filter(([name]) => name && !isPlaceholder(name))
+        );
+        for (const [name, value] of Object.entries(item.query ?? {})) if (!query.has(name)) query.set(name, value);
+        for (const [name, value] of query)
+            parameters.push({ name, in: "query", required: false, schema: schemaOf(value) });
 
         // Build a location description for server action entries.
         let locationDescription: string | undefined;
@@ -270,8 +279,19 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
         };
 
         if (!methodIsValid) {
-            (operationObject as any).description =
-                `Note: original HTTP method ${JSON.stringify(item.method)} could not be determined; defaulted to GET — verify before use.`;
+            const note = `Note: original HTTP method ${JSON.stringify(item.method)} could not be determined; defaulted to GET — verify before use.`;
+            operationObject.description = [note, locationDescription].filter(Boolean).join("\n");
+        }
+
+        if (server && server !== originOf(globalsUtil.getTargetUrl() ?? ""))
+            operationObject.servers = [serverOf(server)];
+
+        const auth = Object.entries(item.headers || {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
+        const scheme = /^(bearer|basic)\b/i.exec(String(auth ?? ""))?.[1].toLowerCase();
+        if (scheme) {
+            spec.components ??= { securitySchemes: {} };
+            spec.components.securitySchemes[`${scheme}Auth`] = { type: "http", scheme };
+            operationObject.security = [{ [`${scheme}Auth`]: [] }];
         }
 
         if (parameters.length > 0) {
@@ -280,6 +300,11 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
 
         if (item.body) {
             let requestBody: RequestBody;
+            const declared = Object.entries(item.headers || {}).find(([name]) => name.toLowerCase() === "content-type");
+            const mediaType =
+                /^[\w.+-]+\/[\w.+-]+/.exec(String(declared?.[1] ?? ""))?.[0].toLowerCase() ??
+                item.bodyType ??
+                "application/json";
             try {
                 const body = JSON.parse(item.body);
                 if (Array.isArray(body)) {
@@ -295,40 +320,16 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
                         },
                     };
                 } else if (typeof body === "object" && body !== null) {
-                    const properties: RequestBody["content"]["application/json"]["schema"]["properties"] = {};
-                    for (const key in body) {
-                        const value = body[key];
-                        const type = getOpenApiType(value);
-                        properties[key] = {
-                            type: type,
-                            example: value,
-                        };
-                        if (value === null) {
-                            properties[key].nullable = true;
-                        }
-                    }
-                    requestBody = {
-                        content: {
-                            "application/json": {
-                                schema: {
-                                    type: "object",
-                                    properties: properties,
-                                },
-                            },
-                        },
-                    };
+                    const properties = Object.fromEntries(Object.entries(body).map(([k, v]) => [k, schemaOf(v)]));
+                    requestBody = { content: { [mediaType]: { schema: { type: "object", properties } } } };
                 } else {
                     throw new Error("Body is not a JSON object.");
                 }
             } catch (error) {
                 // Fallback for non-JSON bodies
+                const unresolved = isPlaceholder(item.body) ? ({ "x-unresolved": true } as const) : {};
                 requestBody = {
-                    content: {
-                        "application/json": {
-                            schema: { type: "string" },
-                            example: item.body,
-                        },
-                    },
+                    content: { [mediaType]: { schema: { type: "string", ...unresolved }, example: item.body } },
                 };
             }
             operationObject.requestBody = requestBody;

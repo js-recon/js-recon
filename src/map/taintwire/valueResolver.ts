@@ -1,484 +1,1794 @@
-import type { PookieGraph } from "@js-recon/taintwire";
-
-// Variants kept per expression; any fan-out past this is dropped.
-const MAX_VARIANTS = 16;
-
-// Literals evaluate to their stored `value` column (template text is the cooked string).
-const LITERALS = new Set(["StringLiteral", "NumericLiteral", "BooleanLiteral", "TemplateElement"]);
-
-// Nodes whose value depends on the order of their AST children, so they are built from `SON`
-// edges. Every other node takes the union of what flows into it (FLOWS_TO / ARGUMENT_TO /
-// RETURNS_TO): identifiers, conditionals, `||`/`??`, assignments, returns, resolved calls.
-const STRUCTURAL = new Set([
-    ...LITERALS,
-    "TemplateLiteral",
-    "BinaryExpression",
-    "MemberExpression",
-    "ObjectExpression",
-]);
-
-type Row = Record<string, any>;
-
-/** Node table name from a taintwire node id (`<type>_<hex>`), as taintwire's own `code()` does. */
-const label = (id: string): string => id.slice(0, id.lastIndexOf("_"));
-
-const uniq = (xs: string[]): string[] => [...new Set(xs)].slice(0, MAX_VARIANTS);
-
-const cross = (parts: string[][]): string[] =>
-    uniq(parts.reduce<string[]>((acc, p) => acc.flatMap((a) => p.map((b) => a + b)), [""]));
+import { FlowGraph, FlowNode, enclosingFn, isFn, keyName, kid, kids, last, within } from "./flowGraph.js";
 
 /**
- * Cypher-backed value resolver over one taintwire graph. Results are memoised per graph.
- *
- * ponytail: flow-insensitive (taintwire's FLOWS_TO summarises every write to a binding), so a
- * compound `u += "/x"` loses its ordering and cycles are cut on revisit. taintwire has no
- * property/heap pass; `project()` covers what's local: destructuring, `o.k` of an object/array
- * literal (also returned from a function), and React hook summaries. Writes to a property
- * (`o.k = v`) stay unseen.
+ * Demand-driven abstract evaluation over a FlowGraph: what an expression may evaluate to, given who called the function
+ * it's in. Values are structured (objects, arrays, functions, class instances), so property reads, spreads, methods and
+ * `this` resolve to what was stored; a string keeps the parts that aren't known as holes.
  */
-export const makeResolver = (graph: PookieGraph) => {
-    /** graph.query, treating a node table that doesn't exist (no node of that AST type) as no rows. */
-    const query = async (cypher: string, params?: Record<string, unknown>): Promise<Row[]> => {
+
+// A hole is a named unknown inside a string, delimited by private-use characters so that literal `[` `]` `{` `}` in a
+// URL stay literal. asText() turns it into the `[var x]` form the rest of `map` uses.
+const OPEN = "\uE000";
+const WHO = "\uE002"; // + index in `owners` of the function whose caller has the value
+const CLOSE = "\uE001";
+const HOLES = /\uE000([^\uE001\uE002]*)(?:\uE002\d+)?\uE001/g;
+const owners: FlowNode[] = [];
+const ownerIds = new Map<FlowNode, number>();
+const hole = (label: string, who?: FlowNode): string => {
+    if (!who) return OPEN + label + CLOSE;
+    if (!ownerIds.has(who)) ownerIds.set(who, owners.push(who) - 1);
+    return OPEN + label + WHO + ownerIds.get(who) + CLOSE;
+};
+/** `s` with its holes written as `[var x]` / `[MemberExpression -> a.b]` / `[call:f()]`. */
+export const asText = (s: string): string => s.replace(HOLES, "[$1]");
+/** `s` is, or starts with, something unknown. */
+export const isUnknown = (s: string): boolean => s.startsWith(OPEN);
+
+/** `s` has a part that a caller which isn't known would tell. */
+export const isOpen = (s: string): boolean => s.includes(WHO);
+/** What `s` may be once its open parts are known. */
+export const openPattern = (s: string): RegExp =>
+    new RegExp(
+        `^${s
+            .split(/(\uE000[^\uE001]*\uE001)/)
+            .map((p) => (isOpen(p) ? "[^]*" : asText(p).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+            .join("")}$`
+    );
+
+/** One activation of a function: its arguments, its `this`, and the activation it closes over. */
+interface Env {
+    id: number;
+    fn: FlowNode;
+    arg: (i: number) => Val[] | undefined;
+    self?: () => Val[];
+    up?: Env;
+}
+
+export type Val =
+    | { k: "str"; s: string }
+    | { k: "num"; n: number }
+    | { k: "bool"; b: boolean }
+    | { k: "nil" }
+    /**
+     * Unknown. `glob` is the path of a host global (`fetch`, `location.origin`); `call` the call that produced it; `who`
+     * the function whose callers would tell.
+     */
+    | { k: "unk"; label: string; glob?: string; call?: FlowNode; env?: Env; who?: FlowNode }
+    /** An object literal, array literal, function or class at `node`. */
+    | { k: "obj" | "arr" | "fn" | "cls"; node: FlowNode; env?: Env }
+    /** `new X()`: `cls` is a class or ES5 constructor of the app, `glob` a host class; `node` the `new` expression. */
+    | { k: "inst"; cls?: FlowNode; glob?: string; node?: FlowNode; env?: Env; who?: FlowNode }
+    /** Values made by a builtin or a library model rather than by one literal. */
+    | { k: "list"; items: Val[][] }
+    | { k: "rec"; props: Map<string, Val[]>; node?: FlowNode }
+    /** Spread / Object.assign: later layers win. */
+    | { k: "merge"; layers: Val[][] }
+    /** JSON.stringify(of). */
+    | { k: "json"; of: Val[] }
+    /** An HTTP client instance: `axios.create(config)` and lookalikes. */
+    | { k: "client"; config: Val[] };
+
+const NIL: Val = { k: "nil" };
+const str = (s: string): Val => ({ k: "str", s });
+
+// Values kept per expression and context. A wrapper's callers are separate contexts, not variants of one.
+const MAX_VALUES = 48;
+const MAX_STACK = 120;
+const STEPS_PER_VALUE = 10_000;
+// Work per request: past the first limit contexts aren't split further, past the second the rest are left out.
+const STEPS_PER_REQUEST = 150_000;
+const MAX_CONTEXTS = 3000;
+
+// Array methods whose callback gets the receiver's elements.
+const ELEMENT_CB = /^(?:forEach|map|filter|flatMap|find|findIndex|findLast|findLastIndex|some|every)$/;
+// String methods that keep what they're called on, when the result can't be computed.
+const PASS_THROUGH =
+    /^(?:slice|substring|substr|trim|trimStart|trimEnd|toLowerCase|toUpperCase|toString|valueOf|normalize|replace|replaceAll|toLocaleLowerCase|toLocaleUpperCase|toLocaleString|bind|filter|sort|reverse|flat|values|toJSON|freeze|flush|then|catch|finally|unref)$/;
+const ENCODERS = new Set(["encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "unescape", "String"]);
+const GLOBAL_OBJECTS = new Set(["window", "self", "globalThis", "top", "parent", "global"]);
+const CLIENT_KEYS = ["baseURL", "baseUrl", "prefixUrl", "timeout", "headers", "withCredentials", "paramsSerializer"];
+const CLIENT_CLASS_KEYS = ["baseURL", "prefixUrl"];
+
+const uniqBy = (vs: Val[]): Val[] => {
+    if (vs.length < 2) return vs;
+    const seen = new Set<unknown>();
+    const out: Val[] = [];
+    for (const v of vs) {
+        const key =
+            v.k === "str" ? `s${v.s}` : v.k === "num" ? `n${v.n}` : v.k === "bool" ? `b${v.b}` : v.k === "nil" ? "nil"
+            : v.k === "unk" ? `u${v.label}${v.who?.id ?? ""}` : "node" in v && v.node ? `${v.node.id}|${"env" in v ? (v.env?.id ?? 0) : 0}` : v; // prettier-ignore
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(v);
+        if (out.length === MAX_VALUES) break;
+    }
+    return out;
+};
+
+/** A short dotted name for an expression, for placeholders: no brackets, quotes, operators or whitespace. */
+export const labelOf = (n: FlowNode | undefined, depth = 0): string => {
+    if (!n || depth > 6) return "value";
+    switch (n.type) {
+        case "Identifier":
+            return n.name ?? "value";
+        case "ThisExpression":
+            return "this";
+        case "MemberExpression": {
+            const p = kid(n, "property");
+            const key = keyName(n) ?? (n.computed && p?.type === "Identifier" ? p.name : "item");
+            return `${labelOf(kid(n, "object"), depth + 1)}.${String(key).replace(/[^\w$#-]+/g, "_")}`;
+        }
+        case "CallExpression":
+        case "NewExpression":
+            return `${labelOf(kid(n, "callee"), depth + 1)}()`;
+        case "SequenceExpression":
+            return labelOf(last(kids(n, "expressions")), depth + 1);
+        case "AwaitExpression":
+        case "UnaryExpression":
+            return labelOf(kid(n, "argument"), depth + 1);
+        case "AssignmentExpression":
+        case "LogicalExpression":
+            return labelOf(kid(n, "left"), depth + 1);
+        case "ConditionalExpression":
+            return labelOf(kid(n, "consequent"), depth + 1);
+        default:
+            return "value";
+    }
+};
+/** `n` isn't known; `of` is what that comes from, if that is what isn't known. */
+const unknown = (n: FlowNode, env?: Env, of: Val[] = []): Val => {
+    const l = labelOf(n);
+    const who = of.map((v) => (v.k === "unk" || v.k === "inst" ? v.who : undefined)).find((x) => x);
+    const from = who ? { who } : {};
+    if (n.type === "MemberExpression") return { k: "unk", label: `MemberExpression -> ${l}`, ...from };
+    if (n.type === "CallExpression") return { k: "unk", label: `call:${l}`, call: n, env };
+    if (n.type === "NewExpression") return { k: "unk", label: `call:new ${l}`, call: n, env };
+    return { k: "unk", label: `var ${l.replace(/[^\w$.]/g, "")}`, ...from };
+};
+
+/** The text of a value in a string context. */
+export const textOf = (v: Val): string => {
+    switch (v.k) {
+        case "str":
+            return v.s;
+        case "num":
+            return String(v.n);
+        case "bool":
+            return String(v.b);
+        case "nil":
+            return "";
+        case "unk":
+            return hole(v.label, v.who);
+        case "rec": {
+            const href = v.props.get("href")?.[0];
+            return href ? textOf(href) : hole("var value");
+        }
+        case "list":
+            return v.items.map((i) => (i[0] ? textOf(i[0]) : "")).join(",");
+        case "inst":
+            return hole(`call:new ${v.glob ?? "value"}()`);
+        case "obj":
+        case "arr":
+        case "fn":
+        case "cls":
+            return hole(`var ${v.k === "obj" ? "object" : v.k === "arr" ? "array" : "value"}`);
+        default:
+            return hole("var value");
+    }
+};
+
+const cross = (parts: string[][]): Val[] => {
+    let acc = [""];
+    for (const p of parts) {
+        const next: string[] = [];
+        for (const a of acc) for (const b of p) if (next.length < MAX_VALUES) next.push(a + b);
+        acc = [...new Set(next)];
+    }
+    return acc.map(str);
+};
+const texts = (vs: Val[]): string[] => [...new Set(vs.map(textOf))];
+
+export interface CallSite {
+    call: FlowNode;
+    /** Argument nodes in the callee's parameter order. */
+    args: FlowNode[];
+    /** The call forwards the arguments of the function it's in (`f.apply(this, arguments)`). */
+    self?: FlowNode;
+}
+
+export const makeResolver = (g: FlowGraph) => {
+    // ---- indexes -------------------------------------------------------------------------------------------------
+    const memberCalls = new Map<string, FlowNode[]>(); // key -> calls `<x>.key(...)`
+    const memberWrites = new Map<string, { obj: FlowNode; rhs: FlowNode; n: FlowNode }[]>(); // key -> `<x>.key = rhs`
+    const add = <K, T>(m: Map<K, T[]>, k: K, v: T) => (m.has(k) ? m.get(k)!.push(v) : m.set(k, [v]));
+    for (const c of g.ofType("CallExpression")) {
+        const f = kid(c, "callee");
+        const key = f?.type === "MemberExpression" ? keyName(f) : undefined;
+        if (key !== undefined) add(memberCalls, key, c);
+    }
+    for (const a of g.ofType("AssignmentExpression")) {
+        const l = kid(a, "left");
+        const key = a.operator === "=" && l?.type === "MemberExpression" ? keyName(l) : undefined;
+        if (key !== undefined) add(memberWrites, key, { obj: kid(l, "object")!, rhs: kid(a, "right")!, n: a });
+    }
+    // Functions stored under a property name, to tell whether `x.name()` can only be one of them.
+    const definedAs = new Map<string, FlowNode[]>();
+    const propValueFn = (p: FlowNode) => (isFn(p) ? p : isFn(kid(p, "value")) ? kid(p, "value") : undefined);
+    for (const p of g.ofType("ObjectProperty", "ObjectMethod", "ClassMethod", "ClassProperty")) {
+        const f = propValueFn(p);
+        const key = f && keyName(p);
+        if (key) add(definedAs, key, f!);
+    }
+
+    // ---- evaluation state ----------------------------------------------------------------------------------------
+    let envs = 0;
+    let binds = new Map<FlowNode, Env>(); // callers chosen for the functions around the sink being resolved
+    let open = new Set<FlowNode>(); // functions whose parameters were read without a known caller
+    let need = new Set<FlowNode>(); // those that decide between known values
+    let steps = 0;
+    let total = 0;
+    let stack = 0;
+    // What the running evaluation depends on besides the code: the oldest activation it read (0: a caller that isn't
+    // known), and the outermost evaluation it was cut short by (0: by a limit). A result that needs neither is the same
+    // in every context and is kept.
+    let oldest = Infinity;
+    let cutAt = Infinity;
+    const reads = (e: Env | undefined) => {
+        for (let x = e; x; x = x.up) oldest = Math.min(oldest, x.id);
+    };
+    const cut = (depth = 0) => (cutAt = Math.min(cutAt, depth));
+    const pure = new Map<FlowNode, Val[]>();
+    let ctxMemo = new Map<FlowNode, Map<number, { vs: Val[]; oldest: number; cut: boolean }>>();
+    const active = new Map<FlowNode, Map<number, number>>(); // node -> activation -> stack depth
+
+    const env = (fn: FlowNode, arg: Env["arg"], up?: Env, self?: () => Val[]): Env => ({
+        id: ++envs,
+        fn,
+        arg,
+        self,
+        up,
+    });
+    const frameOf = (fn: FlowNode, e?: Env): Env | undefined => {
+        let x = e;
+        while (x && x.fn !== fn) x = x.up;
+        x ??= binds.get(fn);
+        oldest = Math.min(oldest, x?.id ?? 0);
+        return x;
+    };
+
+    const ev = (n: FlowNode | undefined, e?: Env): Val[] => {
+        if (!n) return [];
+        const known = pure.get(n);
+        if (known) return known;
+        const eid = e?.id ?? 0;
+        const m = ctxMemo.get(n)?.get(eid);
+        if (m) {
+            oldest = Math.min(oldest, m.oldest);
+            if (m.cut) cut();
+            return m.vs;
+        }
+        const running = active.get(n)?.get(eid);
+        if (running !== undefined) {
+            cut(running);
+            return [];
+        }
+        if (stack === 0) steps = 0;
+        total++;
+        if (++steps > STEPS_PER_VALUE || stack > MAX_STACK) {
+            cut();
+            return [unknown(n, e)];
+        }
+        if (!active.has(n)) active.set(n, new Map());
+        const depth = ++stack;
+        active.get(n)!.set(eid, depth);
+        const [outerOldest, outerCut, before] = [oldest, cutAt, envs];
+        oldest = cutAt = Infinity;
         try {
-            return await graph.query(cypher, params);
-        } catch (e) {
-            if (/does not exist/.test((e as Error).message)) return [];
-            throw e;
-        }
-    };
-
-    const rows = new Map<string, Row>();
-    const row = async (id: string): Promise<Row> => {
-        if (!rows.has(id)) {
-            const [r] = await query(
-                `MATCH (n:\`${label(id)}\`) WHERE n.id = $id RETURN n.name AS name, n.value AS value, n.operator AS operator`,
-                { id }
-            );
-            rows.set(id, r ?? {});
-        }
-        return rows.get(id)!;
-    };
-
-    const sons = new Map<string, Row[]>();
-    /** Child ids of `id` under the Babel field `key`, in array order. */
-    const kids = async (id: string, key: string): Promise<string[]> => {
-        if (!sons.has(id)) {
-            sons.set(
-                id,
-                await query(
-                    `MATCH (n:\`${label(id)}\`)-[s:SON]->(c) WHERE n.id = $id RETURN s.key AS key, s.idx AS idx, c.id AS id ORDER BY s.idx`,
-                    { id }
-                )
-            );
-        }
-        return sons
-            .get(id)!
-            .filter((r) => r.key === key)
-            .map((r) => r.id);
-    };
-
-    const inflows = new Map<string, string[]>();
-    const inflow = async (id: string, rels = "FLOWS_TO|ARGUMENT_TO|RETURNS_TO"): Promise<string[]> => {
-        const key = `${rels}|${id}`;
-        if (!inflows.has(key))
-            inflows.set(
-                key,
-                (
-                    await query(
-                        `MATCH (src)-[:${rels}]->(n:\`${label(id)}\`) WHERE n.id = $id RETURN DISTINCT src.id AS id`,
-                        { id }
-                    )
-                ).map((r) => r.id)
-            );
-        return inflows.get(key)!;
-    };
-
-    // Placeholders use the legacy formats, so replaceUrlPlaceholders turns them into OpenAPI params.
-    const placeholder = async (id: string): Promise<string> => {
-        const type = label(id);
-        if (type === "Identifier") return `[var ${(await row(id)).name}]`;
-        if (type === "MemberExpression") return `[MemberExpression -> ${await graph.code(id)}]`;
-        if (type === "CallExpression" || type === "NewExpression") {
-            const callee = await graph.code((await kids(id, "callee"))[0]);
-            return `[call:${type === "NewExpression" ? "new " : ""}${callee}()]`;
-        }
-        return `[call:${await graph.code(id)}]`;
-    };
-
-    const parents = new Map<string, Row | undefined>();
-    const parentOf = async (id: string): Promise<Row | undefined> => {
-        if (!parents.has(id)) parents.set(id, await parentQuery(id));
-        return parents.get(id);
-    };
-    const parentQuery = async (id: string): Promise<Row | undefined> =>
-        (
-            await query(
-                `MATCH (p)-[s:SON]->(n:\`${label(id)}\`) WHERE n.id = $id RETURN p.id AS id, p.type AS type, s.key AS key, s.idx AS idx`,
-                { id }
-            )
-        )[0];
-
-    // A call's callee name: `f(...)`, `n.f(...)` or `(0, n.f)(...)`.
-    const calleeName = async (call: string): Promise<string | undefined> => {
-        let [c] = await kids(call, "callee");
-        while (c && label(c) === "SequenceExpression") {
-            const es = await kids(c, "expressions");
-            c = es[es.length - 1];
-        }
-        if (!c) return undefined;
-        if (label(c) === "Identifier") return (await row(c)).name;
-        if (label(c) === "MemberExpression") {
-            const [prop] = await kids(c, "property");
-            return label(prop) === "Identifier" ? (await row(prop)).name : undefined;
-        }
-        return undefined;
-    };
-
-    // The expressions a function returns: a concise arrow body, or its body's top-level `return x`.
-    // shortcut: returns nested in if/try blocks are missed; walk the function's own ReturnStatements if a hook needs it.
-    const returned = async (fn: string): Promise<string[]> => {
-        if (!/Function/.test(label(fn))) return [];
-        const [body] = await kids(fn, "body");
-        if (!body) return [];
-        if (label(body) !== "BlockStatement") return [body];
-        const out: string[] = [];
-        for (const st of await kids(body, "body"))
-            if (label(st) === "ReturnStatement") out.push(...(await kids(st, "argument")));
-        return out;
-    };
-
-    const keySteps = new Map<string, string | number | undefined>();
-    const keyStep = async (member: string): Promise<string | number | undefined> => {
-        if (!keySteps.has(member)) keySteps.set(member, await keyStepQuery(member));
-        return keySteps.get(member);
-    };
-    const keyStepQuery = async (member: string): Promise<string | number | undefined> => {
-        const [prop] = await kids(member, "property");
-        if (!prop) return undefined;
-        const computed = (
-            await query(`MATCH (m:MemberExpression) WHERE m.id = $id RETURN m.props AS p`, { id: member })
-        )[0]?.p;
-        const isComputed = typeof computed === "string" && computed.includes('"computed":true');
-        const r = await row(prop);
-        if (!isComputed) return label(prop) === "Identifier" ? r.name : undefined;
-        if (label(prop) === "NumericLiteral") return Number(r.value);
-        if (label(prop) === "StringLiteral") return String(r.value);
-        return undefined;
-    };
-
-    /** Where a declared name sits in a destructuring pattern: the initializer and the path to it (`[a] = x` -> x, [0]). */
-    const patternOf = async (decl: string): Promise<{ init: string; steps: (string | number)[] } | undefined> => {
-        const steps: (string | number)[] = [];
-        let node = decl;
-        for (let i = 0; i < 12; i++) {
-            const p = await parentOf(node);
-            if (!p) return undefined;
-            if (p.type === "ArrayPattern" && p.key === "elements") steps.unshift(Number(p.idx));
-            else if (p.type === "ObjectProperty" && p.key === "value") {
-                const [k] = await kids(p.id, "key");
-                const r = k ? await row(k) : {};
-                const name = r.name ?? r.value;
-                if (name === undefined || name === null) return undefined;
-                steps.unshift(String(name));
-            } else if (p.type === "ObjectPattern" || (p.type === "AssignmentPattern" && p.key === "left")) {
-                // keep climbing
-            } else if (
-                (p.type === "VariableDeclarator" && p.key === "id") ||
-                (p.type === "AssignmentExpression" && p.key === "left")
-            ) {
-                const [init] = await kids(p.id, p.type === "VariableDeclarator" ? "init" : "right");
-                return init && steps.length > 0 ? { init, steps } : undefined;
-            } else return undefined;
-            node = p.id;
-        }
-        return undefined;
-    };
-
-    // Values written through a useState setter: `[s, set] = useState(x)` / webpack's `d = l(useState(x), 2), set = d[1]`,
-    // then `set(v)`. A functional update `set(prev => v)` counts with what it returns.
-    const setterWrites = async (stateCall: string): Promise<string[]> => {
-        const setters: string[] = [];
-        const p = await parentOf(stateCall);
-        if (p?.type === "VariableDeclarator" && p.key === "init") {
-            const [pat] = await kids(p.id, "id");
-            if (pat && label(pat) === "ArrayPattern") {
-                const set = (await kids(pat, "elements"))[1];
-                if (set) setters.push(set);
+            const vs = uniqBy(evaluate(n, e));
+            if (oldest > before) oldest = Infinity; // only activations of calls it made itself
+            if (cutAt >= depth) cutAt = Infinity; // only by its own recursion
+            if (oldest === Infinity && cutAt === Infinity) pure.set(n, vs);
+            else {
+                if (!ctxMemo.has(n)) ctxMemo.set(n, new Map());
+                ctxMemo.get(n)!.set(eid, { vs, oldest, cut: cutAt < Infinity });
             }
-        } else if (p?.type === "CallExpression" && p.key === "arguments" && Number(p.idx) === 0) {
-            // slicedToArray(useState(x), n): `[1]` read off the helper's result or a binding it flows into
-            for (const cypher of [
-                `MATCH (m:MemberExpression)-[o:SON]->(h:CallExpression), (m)-[pk:SON]->(n:NumericLiteral) WHERE h.id = $id AND o.key = 'object' AND pk.key = 'property' RETURN m.id AS id, n.value AS v`,
-                `MATCH (h:CallExpression)-[:FLOWS_TO* ACYCLIC 1..3]->(x)<-[o:SON]-(m:MemberExpression)-[pk:SON]->(n:NumericLiteral) WHERE h.id = $id AND o.key = 'object' AND pk.key = 'property' RETURN m.id AS id, n.value AS v`,
-            ])
-                for (const r of await query(cypher, { id: p.id })) if (String(r.v) === "1") setters.push(r.id);
-        }
-        if (setters.length === 0) return [];
-        const out: string[] = [];
-        const calls = await query(
-            `MATCH (s)-[:FLOWS_TO* ACYCLIC 1..4]->(c0)<-[k:SON]-(c:CallExpression) WHERE s.id IN $ids AND k.key = 'callee' RETURN DISTINCT c.id AS id`,
-            { ids: setters }
-        );
-        for (const { id } of calls) {
-            const [a] = await kids(id, "arguments");
-            if (!a) continue;
-            for (const r of /Function/.test(label(a)) ? await returned(a) : [a]) out.push(...(await values(r)));
-        }
-        return out;
-    };
-
-    // useContext(ctx): the `value` of each `<ctx.Provider value>` (or React 19 `<ctx value>`) element the createContext()
-    // result reaches, or createContext's default when there's none.
-    const contextValues = async (ctxArg: string): Promise<string[]> => {
-        const out: string[] = [];
-        const makers = await query(
-            `MATCH (c:CallExpression)-[:FLOWS_TO* ACYCLIC 1..8]->(a) WHERE a.id = $id RETURN DISTINCT c.id AS id`,
-            {
-                id: ctxArg,
-            }
-        );
-        for (const { id: maker } of makers) {
-            if ((await calleeName(maker)) !== "createContext") continue;
-            const props = [
-                ...(await query(
-                    `MATCH (c:CallExpression)-[:FLOWS_TO* ACYCLIC 1..8]->(o)<-[ok:SON]-(m:MemberExpression)-[pk:SON]->(p:Identifier), (j:CallExpression)-[a0:SON]->(m), (j)-[a1:SON]->(props:ObjectExpression)
-                     WHERE c.id = $id AND ok.key = 'object' AND pk.key = 'property' AND p.name = 'Provider' AND a0.key = 'arguments' AND a0.idx = 0 AND a1.key = 'arguments' AND a1.idx = 1
-                     RETURN DISTINCT props.id AS id`,
-                    { id: maker }
-                )),
-                ...(await query(
-                    `MATCH (c:CallExpression)-[:FLOWS_TO* ACYCLIC 1..8]->(o), (j:CallExpression)-[a0:SON]->(o), (j)-[a1:SON]->(props:ObjectExpression)
-                     WHERE c.id = $id AND a0.key = 'arguments' AND a0.idx = 0 AND a1.key = 'arguments' AND a1.idx = 1
-                     RETURN DISTINCT props.id AS id`,
-                    { id: maker }
-                )),
-            ];
-            const before = out.length;
-            for (const { id } of props) out.push(...(await project(id, ["value"])));
-            if (out.length === before) {
-                const [d] = await kids(maker, "arguments");
-                if (d) out.push(...(await values(d)));
-            }
-        }
-        return out;
-    };
-
-    // React hook summaries by callee name (no heap model needed): what the hook call itself evaluates to.
-    // TODO(hooks): useReducer state after dispatch (reducer return values), useRef(x).current writes, useSyncExternalStore,
-    // Vue ref(x).value / computed(() => x), and custom hooks that store the URL behind a heap object (`obj.url = x`)
-    // need property flow (a heap model).
-    const hookResult = async (call: string): Promise<string[] | undefined> => {
-        const name = await calleeName(call);
-        const args = await kids(call, "arguments");
-        if (name === "useMemo" && args[0]) return returned(args[0]);
-        if (name === "useDeferredValue" && args[0]) return [args[0]];
-        return undefined;
-    };
-
-    const projecting = new Set<string>();
-    const projected = new Map<string, string[]>();
-    /** Every string the `path` (object keys / array indexes) of `id`'s value may be, through patterns, literals and hooks. */
-    const project = async (id: string, path: (string | number)[], depth = 0): Promise<string[]> => {
-        if (path.length === 0) return values(id);
-        const key = `${id}|${path.join("\0")}`;
-        if (projected.has(key)) return projected.get(key)!;
-        if (depth > 16 || projecting.has(key)) return [];
-        projecting.add(key);
-        try {
-            // Like values(), a result cut short by a cycle or the depth cap is memoised as is.
-            const out = await projectOnce(id, path, depth);
-            projected.set(key, out);
-            return out;
+            return vs;
+        } catch (err) {
+            // builtins and property chains nest more than `stack` counts
+            if (!(err instanceof RangeError) || depth > 1) throw err;
+            cut();
+            return [unknown(n)];
         } finally {
-            projecting.delete(key);
+            oldest = Math.min(oldest, outerOldest);
+            cutAt = Math.min(cutAt, outerCut);
+            stack--;
+            active.get(n)!.delete(eid);
         }
     };
-    const projectOnce = async (id: string, path: (string | number)[], depth: number): Promise<string[]> => {
-        {
-            const [step, ...rest] = path;
-            const type = label(id);
-            const each = async (ids: string[], p = path) => {
-                const out: string[] = [];
-                for (const x of ids) out.push(...(await project(x, p, depth + 1)));
-                return uniq(out);
-            };
-            if (type === "ObjectExpression") {
-                if (typeof step !== "string") return [];
-                for (const prop of await kids(id, "properties")) {
-                    if (label(prop) !== "ObjectProperty") continue;
-                    const [k] = await kids(prop, "key");
-                    const r = await row(k);
-                    if (String(r.name ?? r.value) === step) return each(await kids(prop, "value"), rest);
+    const evAll = (ns: FlowNode[], e?: Env): Val[] => uniqBy(ns.flatMap((n) => ev(n, e)));
+
+    // ---- functions, classes, `this` --------------------------------------------------------------------------------
+    const returnsMemo = new Map<FlowNode, FlowNode[]>();
+    /** The expressions `fn` returns: a concise arrow body, or every `return x` of its own. */
+    const returnsOf = (fn: FlowNode): FlowNode[] => {
+        if (returnsMemo.has(fn)) return returnsMemo.get(fn)!;
+        const body = kid(fn, "body");
+        const out: FlowNode[] = [];
+        if (body && body.type !== "BlockStatement") out.push(body);
+        else {
+            const todo = body ? [body] : [];
+            while (todo.length) {
+                const x = todo.pop()!;
+                if (x.type === "ReturnStatement") {
+                    const a = kid(x, "argument");
+                    if (a) out.push(a);
+                }
+                for (const c of x.kids) if (!isFn(c) && !/^Class/.test(c.type)) todo.push(c);
+            }
+        }
+        returnsMemo.set(fn, out);
+        return out;
+    };
+
+    const thisWrites = new Map<FlowNode, Map<string, FlowNode[]>>(); // class -> key -> values assigned to `this.key`
+    const ownerMemo = new Map<FlowNode, FlowNode | undefined>();
+    /** The class (or ES5 constructor function) whose instances are `this` in `fn`, or the object literal `fn` is a method of. */
+    const ownerOf = (fn: FlowNode): FlowNode | undefined => {
+        if (ownerMemo.has(fn)) return ownerMemo.get(fn);
+        ownerMemo.set(fn, undefined); // ev() below can come back here
+        const p = fn.parent;
+        let owner: FlowNode | undefined;
+        if (fn.type === "ClassMethod" || fn.type === "ClassPrivateMethod") owner = p?.parent;
+        else if (fn.type === "ObjectMethod") owner = p;
+        else if (p?.type === "ObjectProperty" && fn.key === "value") {
+            // Babel's createClass(C, [{key: "m", value: function () {}}])
+            const o = p.parent!;
+            const named = keyName(p) === "value" && kids(o, "properties").find((q) => keyName(q) === "key");
+            const list = named && o.parent?.type === "ArrayExpression" ? o.parent : undefined;
+            const make = list?.parent?.type === "CallExpression" ? list.parent : undefined;
+            owner = make ? ev(kids(make, "arguments")[0]).flatMap((v) => (v.k === "fn" ? [v.node] : []))[0] : o;
+        } else if (p?.type === "AssignmentExpression" && fn.key === "right") {
+            // C.prototype.m = function () {}
+            const l = kid(p, "left")!;
+            const o = kid(l, "object");
+            if (o?.type === "MemberExpression" && keyName(o) === "prototype")
+                owner = ev(kid(o, "object")).flatMap((v) => (v.k === "fn" || v.k === "cls" ? [v.node] : []))[0];
+        }
+        // an ES5 constructor: `new F()` exists or it assigns to this
+        if (!owner && (fn.type === "FunctionDeclaration" || fn.type === "FunctionExpression")) owner = fn;
+        ownerMemo.set(fn, owner);
+        return owner;
+    };
+    /** The non-arrow function (or class field) `n`'s `this` belongs to. */
+    const thisScope = (n: FlowNode): FlowNode | undefined => {
+        let p = n.parent;
+        while (p && !((isFn(p) && p.type !== "ArrowFunctionExpression") || p.type === "ClassProperty")) p = p.parent;
+        return p;
+    };
+    const thisOf = (n: FlowNode, e?: Env): Val[] => {
+        const f = thisScope(n);
+        if (!f) return [{ k: "unk", label: "var this" }];
+        if (f.type === "ClassProperty")
+            return [f.isStatic ? { k: "cls", node: f.parent!.parent! } : { k: "inst", cls: f.parent!.parent!, env: e }];
+        const frame = frameOf(f, e);
+        reads(e);
+        const own = frame?.self?.() ?? [];
+        if (own.length) return own;
+        const o = ownerOf(f);
+        if (!o) return [{ k: "unk", label: "var this" }];
+        if (o.type === "ObjectExpression") return [{ k: "obj", node: o, env: e }];
+        if (/^Class/.test(o.type) && f.isStatic) return [{ k: "cls", node: o }];
+        // which subclass it is depends on who calls the method
+        if (!subclasses().has(o)) return [{ k: "inst", cls: o, env: e }];
+        open.add(f);
+        return [{ k: "inst", cls: o, env: e, who: f }];
+    };
+    let thisIndexed = false;
+    const indexThis = () => {
+        if (thisIndexed) return;
+        thisIndexed = true;
+        for (const [key, ws] of memberWrites)
+            for (const w of ws) {
+                if (w.obj.type !== "ThisExpression") continue;
+                const f = thisScope(w.n);
+                const o = f?.type === "ClassProperty" ? f.parent?.parent : f && ownerOf(f);
+                if (!o) continue;
+                if (!thisWrites.has(o)) thisWrites.set(o, new Map());
+                add(thisWrites.get(o)!, key, w.rhs);
+            }
+    };
+    const ctorOf = (cls: FlowNode): FlowNode | undefined =>
+        isFn(cls)
+            ? cls
+            : kids(kid(cls, "body"), "body").find((m) => m.type === "ClassMethod" && m.kind === "constructor");
+
+    let subs: Map<FlowNode, FlowNode[]> | undefined;
+    /** class -> the classes that extend it. */
+    const subclasses = () => {
+        if (!subs) {
+            subs = new Map();
+            for (const c of g.ofType("ClassDeclaration", "ClassExpression"))
+                for (const s of ev(kid(c, "superClass"))) if (s.k === "cls" && s.node !== c) add(subs, s.node, c);
+        }
+        return subs;
+    };
+
+    /** Runs `fn` with arguments `arg`: what it returns. */
+    const apply = (f: { node: FlowNode; env?: Env }, arg: Env["arg"], e?: Env, self?: () => Val[]): Val[] => {
+        // recursion, also through other functions: its second round adds nothing the first didn't
+        const running = applying.get(f.node) ?? [];
+        if (running.length > 1) {
+            cut(running[0]);
+            return [];
+        }
+        applying.set(f.node, [...running, stack]);
+        let up = f.env;
+        if (!up) {
+            up = e;
+            while (up && !within(f.node, up.fn)) up = up.up;
+        }
+        try {
+            const inner = env(f.node, arg, up, self);
+            return uniqBy(returnsOf(f.node).flatMap((r) => ev(r, inner)));
+        } finally {
+            applying.set(f.node, running);
+        }
+    };
+    const applying = new Map<FlowNode, number[]>(); // function -> stack depths of its running activations
+    const argsOf = (call: FlowNode, e?: Env): Env["arg"] => {
+        const as = kids(call, "arguments");
+        const spread = as.findIndex((a) => a.type === "SpreadElement");
+        return (i) => {
+            if (spread >= 0 && i >= spread) {
+                const l = ev(kid(as[spread], "argument"), e);
+                const el = l.length === 1 ? prop(l[0], String(i - spread)) : [];
+                return el.length ? el : [unknown(as[spread])];
+            }
+            return as[i] ? ev(as[i], e) : undefined;
+        };
+    };
+
+    // ---- properties ------------------------------------------------------------------------------------------------
+    const aliasMemo = new Map<FlowNode, Set<FlowNode>>();
+    /** Expressions that may be the object, function or class created at `made`: where it flows, calls included. */
+    const aliases = (made: FlowNode): Set<FlowNode> => {
+        if (aliasMemo.has(made)) return aliasMemo.get(made)!;
+        const seen = new Set([made]);
+        const id = /Declaration$/.test(made.type) ? kid(made, "id") : undefined;
+        if (id) seen.add(id);
+        for (const x of seen) {
+            if (seen.size > 2000) break;
+            for (const y of reached(x)) seen.add(y);
+            if (x.key === "arguments" && x.parent?.type === "CallExpression")
+                for (const f of x.parent.callees) {
+                    const p = kids(f, "params")[x.idx];
+                    if (p?.type === "Identifier") seen.add(p);
+                }
+        }
+        aliasMemo.set(made, seen);
+        return seen;
+    };
+    const instanceMemo = new Map<FlowNode, Set<FlowNode>>();
+    /** Expressions that may be an instance of `cls`, or its prototype. */
+    const instances = (cls: FlowNode): Set<FlowNode> => {
+        if (!instanceMemo.has(cls)) {
+            instanceMemo.set(cls, new Set());
+            const protos = [...aliases(cls)].flatMap((x) =>
+                x.key === "object" && x.parent?.type === "MemberExpression" && keyName(x.parent) === "prototype"
+                    ? [x.parent]
+                    : []
+            );
+            instanceMemo.set(cls, new Set([...newsOf(cls), ...protos].flatMap((n) => [...aliases(n)])));
+        }
+        return instanceMemo.get(cls)!;
+    };
+    /** Values assigned to `<v>.key` anywhere outside a class. */
+    const written = (v: Val, key: string): Val[] => {
+        const ws = (memberWrites.get(key) ?? []).filter((w) => w.obj.type !== "ThisExpression");
+        if (!ws.length) return [];
+        const same = v.k === "inst" ? v.cls && instances(v.cls) : "node" in v && v.node && aliases(v.node);
+        return same ? ws.filter((w) => same.has(w.obj)).flatMap((w) => ev(w.rhs)) : [];
+    };
+    const member = (m: FlowNode, key: string, e?: Env): Val[] | undefined => {
+        if (keyName(m) !== key) return undefined;
+        if (isFn(m))
+            return m.kind === "get" ? apply({ node: m, env: e }, () => undefined, e) : [{ k: "fn", node: m, env: e }];
+        return ev(kid(m, "value"), e);
+    };
+    /** What `v.key` may be; empty when `v` is known not to have it. */
+    const prop = (v: Val, key: string, depth = 0): Val[] => {
+        if (depth > 12) return [];
+        switch (v.k) {
+            case "obj": {
+                const ps = kids(v.node, "properties");
+                let vague: Val | undefined;
+                for (let i = ps.length - 1; i >= 0; i--) {
+                    if (ps[i].type === "SpreadElement") {
+                        const src = kid(ps[i], "argument")!;
+                        const vs = ev(src, v.env);
+                        const got = vs.flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1)));
+                        if (got.length)
+                            return uniqBy(
+                                vs.some((x) => x.k === "unk") ? [...got, ...propRest(ps, i, key, v.env, depth)] : got
+                            );
+                        if (vs.some((x) => x.k === "unk"))
+                            vague ??= {
+                                k: "unk",
+                                label: `MemberExpression -> ${labelOf(src)}.${key}`,
+                                who: vs.flatMap((x) => (x.k === "unk" && x.who ? [x.who] : []))[0],
+                            };
+                        continue;
+                    }
+                    const got = member(ps[i], key, v.env);
+                    if (got) return uniqBy([...got, ...written(v, key)]);
+                }
+                const w = written(v, key);
+                return w.length ? w : vague ? [vague] : [];
+            }
+            case "merge": {
+                let vague: Val[] = [];
+                for (let i = v.layers.length - 1; i >= 0; i--) {
+                    const got = v.layers[i].flatMap((x) => prop(x, key, depth + 1));
+                    const sure = got.filter((x) => x.k !== "unk" && x.k !== "nil");
+                    if (sure.length) return uniqBy(sure);
+                    if (!vague.length) vague = got;
+                }
+                return vague;
+            }
+            case "rec": {
+                const own = v.props.get(key) ?? [];
+                return v.node ? uniqBy([...own, ...written(v, key)]) : own;
+            }
+            case "arr": {
+                if (!/^\d+$/.test(key)) return [];
+                const el = kids(v.node, "elements").find((x) => x.idx === Number(key));
+                return el && el.type !== "SpreadElement" ? ev(el, v.env) : [];
+            }
+            case "list":
+                return /^\d+$/.test(key) ? (v.items[Number(key)] ?? []) : [];
+            case "cls": {
+                if (key === "prototype") return [{ k: "inst", cls: v.node }];
+                for (const m of kids(kid(v.node, "body"), "body")) {
+                    const got = m.isStatic ? member(m, key, v.env) : undefined;
+                    if (got) return got;
+                }
+                return written(v, key);
+            }
+            case "fn":
+                return key === "prototype" ? [{ k: "inst", cls: v.node }] : written(v, key);
+            case "inst":
+                return v.cls ? field(v, key, depth) : [];
+            case "client":
+                return key === "defaults" ? v.config : [];
+            case "unk": {
+                if (v.glob !== undefined) {
+                    const path = GLOBAL_OBJECTS.has(v.glob) ? key : `${v.glob}.${key}`;
+                    const set = GLOBAL_OBJECTS.has(v.glob)
+                        ? (memberWrites.get(key) ?? []).filter(
+                              (w) => w.obj.type === "Identifier" && !w.obj.decl && GLOBAL_OBJECTS.has(w.obj.name ?? "")
+                          )
+                        : [];
+                    if (set.length && !/^(?:fetch|location|XMLHttpRequest)$/.test(key))
+                        return uniqBy(set.flatMap((w) => ev(w.rhs)));
+                    return [{ k: "unk", label: `MemberExpression -> ${v.glob}.${key}`, glob: path }];
+                }
+                // `.value` of a signal/ref made by a call that isn't resolved: `ref(x).value`, `computed(() => x).value`
+                if (key === "value" && v.call) {
+                    const a = kids(v.call, "arguments")[0];
+                    if (a) {
+                        const vs = isFn(a) ? returnsOf(a).flatMap((r) => ev(r, v.env)) : ev(a, v.env);
+                        const sure = vs.filter((x) => x.k !== "unk" && x.k !== "nil");
+                        if (sure.length) return sure;
+                    }
                 }
                 return [];
             }
-            if (type === "ArrayExpression") {
-                const el = typeof step === "number" ? (await kids(id, "elements"))[step] : undefined;
-                return el ? each([el], rest) : [];
-            }
-            if (type === "MemberExpression") {
-                const s = await keyStep(id);
-                return s === undefined ? [] : each(await kids(id, "object"), [s, ...path]);
-            }
-            if (type === "CallExpression") {
-                const name = await calleeName(id);
-                const args = await kids(id, "arguments");
-                if (name === "useState" && step === 0 && args[0]) {
-                    const init = /Function/.test(label(args[0])) ? await returned(args[0]) : [args[0]];
-                    const out = await each(init, rest);
-                    return uniq(rest.length === 0 ? [...out, ...(await setterWrites(id))] : out);
-                }
-                if (name === "useReducer" && step === 0 && args[1]) return each([args[1]], rest);
-                if (name === "useRef" && step === "current" && args[0]) return each([args[0]], rest);
-                // Babel's slicedToArray(x, n): x's own elements
-                if (args.length === 2 && label(args[1]) === "NumericLiteral" && typeof step === "number")
-                    return each([args[0]]);
-                const hooked = await hookResult(id);
-                if (hooked) return each(hooked);
-                return each(await inflow(id, "RETURNS_TO"));
-            }
-            const sources = await inflow(id);
-            if (sources.length > 0) return each(sources);
-            if (type === "Identifier") {
-                const pat = await patternOf(id);
-                if (pat) return each([pat.init], [...pat.steps, ...path]);
-            }
-            return [];
+            default:
+                return [];
         }
     };
+    /** `key` in the properties before index `end` of an object literal, for a spread that may not define it. */
+    const propRest = (ps: FlowNode[], end: number, key: string, e: Env | undefined, depth: number): Val[] => {
+        for (let i = end - 1; i >= 0; i--) {
+            const got =
+                ps[i].type === "SpreadElement"
+                    ? ev(kid(ps[i], "argument"), e).flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1)))
+                    : (member(ps[i], key, e) ?? []);
+            if (got.length) return got;
+        }
+        return [];
+    };
+    /** `this.key` of an instance: fields, methods, accessors, `this.key = v` anywhere in the class, then the superclass. */
+    const field = (v: Val & { k: "inst" }, key: string, depth: number): Val[] => {
+        const cls = v.cls!;
+        const ctor = ctorOf(cls);
+        // The constructor's activation, when the `new` that made this instance is known.
+        const made = v.node && ctor ? env(ctor, argsOf(v.node, v.env), undefined, () => [v]) : v.env;
+        const out: Val[] = [];
+        if (!isFn(cls))
+            for (const m of kids(kid(cls, "body"), "body")) {
+                if (m.isStatic || keyName(m) !== key) continue;
+                if (isFn(m))
+                    return m.kind === "get"
+                        ? apply(
+                              { node: m },
+                              () => undefined,
+                              made,
+                              () => [v]
+                          )
+                        : m.kind === "set"
+                          ? []
+                          : [{ k: "fn", node: m }];
+                out.push(...ev(kid(m, "value"), made));
+            }
+        indexThis();
+        for (const rhs of thisWrites.get(cls)?.get(key) ?? []) out.push(...ev(rhs, made));
+        const sure = out.filter((x) => x.k !== "nil");
+        if (sure.length) return uniqBy(sure);
+        if (isFn(cls)) {
+            // C.prototype.key = f, C.prototype = {key: f}, createClass(C, [{key, value}])
+            const proto = written({ k: "inst", cls }, key);
+            if (proto.length) return proto;
+            for (const f of definedAs.get("value") ?? [])
+                if (f.parent?.type === "ObjectProperty" && ownerOf(f) === cls) {
+                    const o = f.parent.parent!;
+                    const named = kids(o, "properties").find((q) => keyName(q) === "key");
+                    if (ev(kid(named, "value")).some((x) => x.k === "str" && x.s === key))
+                        return [{ k: "fn", node: f }];
+                }
+        } else {
+            const w = written(v, key);
+            if (w.length) return w;
+        }
+        // superclass, with the arguments of this constructor's super(...) call
+        const sup = kid(cls, "superClass");
+        if (sup)
+            for (const s of ev(sup))
+                if ((s.k === "cls" || s.k === "fn") && s.node !== cls) {
+                    const call = ctor && superCall(ctor);
+                    const sctor = ctorOf(s.node);
+                    // without a constructor of its own, a class passes the arguments of `new` on; its node stands in for it
+                    const passed: Env["arg"] = (i) => {
+                        const frame = made?.fn === cls ? made : frameOf(cls);
+                        if (!frame) open.add(cls);
+                        return frame ? frame.arg(i) : [{ k: "unk", label: "var value", who: cls }];
+                    };
+                    const args = call ? argsOf(call, made) : v.node ? argsOf(v.node, v.env) : ctor ? undefined : passed;
+                    const up = env(sctor ?? s.node, args ?? (() => undefined), undefined, () => [v]);
+                    const got = field({ k: "inst", cls: s.node, env: up }, key, depth + 1);
+                    if (got.length) return got;
+                }
+        return out;
+    };
+    const superCall = (ctor: FlowNode): FlowNode | undefined => {
+        const todo = [ctor];
+        while (todo.length) {
+            const x = todo.pop()!;
+            if (x.type === "CallExpression" && kid(x, "callee")?.type === "Super") return x;
+            todo.push(...x.kids);
+        }
+        return undefined;
+    };
+    /** The elements of an array value. */
+    const elements = (v: Val, depth = 0): Val[] => {
+        if (depth > 8) return [];
+        if (v.k === "arr")
+            return uniqBy(
+                kids(v.node, "elements").flatMap((x) =>
+                    x.type === "SpreadElement"
+                        ? ev(kid(x, "argument"), v.env).flatMap((y) => elements(y, depth + 1))
+                        : ev(x, v.env)
+                )
+            );
+        return v.k === "list" ? uniqBy(v.items.flat()) : [];
+    };
+    /** The own keys of an object value, in order; undefined when they aren't all known. */
+    const entries = (v: Val, depth = 0): [string, Val[]][] => {
+        if (depth > 8) return []; // `s = {...s, k: v}`
+        if (v.k === "obj")
+            return kids(v.node, "properties").flatMap((p): [string, Val[]][] => {
+                if (p.type === "SpreadElement")
+                    return ev(kid(p, "argument"), v.env).flatMap((x) => entries(x, depth + 1));
+                const key = keyName(p);
+                return key === undefined ? [] : [[key, member(p, key, v.env) ?? []]];
+            });
+        if (v.k === "rec") return [...v.props];
+        if (v.k === "merge") {
+            const m = new Map<string, Val[]>();
+            for (const l of v.layers)
+                for (const x of l.slice(0, 1)) for (const [k, y] of entries(x, depth + 1)) m.set(k, y);
+            return [...m];
+        }
+        return [];
+    };
 
-    const memo = new Map<string, string[]>();
-    const onPath = new Set<string>();
+    // ---- names -----------------------------------------------------------------------------------------------------
+    type Slot = { root: FlowNode; steps: string[]; rest: boolean };
+    /** Climbs from a declared name to the pattern's root (a declarator, assignment, parameter or for-of) and the path to it. */
+    const slotOf = (d: FlowNode): Slot | undefined => {
+        const steps: string[] = [];
+        let n = d;
+        let rest = false;
+        for (let i = 0; i < 24; i++) {
+            const p = n.parent;
+            if (!p) return undefined;
+            if (p.type === "ArrayPattern") {
+                if (!rest) steps.unshift(String(n.idx));
+            } else if (p.type === "ObjectProperty" && n.key === "value") {
+                const k = keyName(p);
+                if (k === undefined) return undefined;
+                steps.unshift(k);
+            } else if (p.type === "RestElement") rest = true;
+            else if (
+                p.type !== "ObjectPattern" &&
+                !(p.type === "AssignmentPattern" && n.key === "left") &&
+                p.type !== "TSParameterProperty"
+            )
+                return { root: n, steps, rest };
+            n = p;
+        }
+        return undefined;
+    };
+    const project = (vs: Val[], steps: string[]): Val[] =>
+        steps.reduce<Val[]>((acc, s) => uniqBy(acc.flatMap((v) => prop(v, s))), vs);
 
-    /** Every string `id` may evaluate to (capped at MAX_VARIANTS). */
-    const values = async (id: string): Promise<string[]> => {
-        if (memo.has(id)) return memo.get(id)!;
-        if (onPath.has(id)) return [];
-        onPath.add(id);
+    /** The arguments a callback gets from the call it's passed to, where that's known without a caller. */
+    const callbackArg = (fn: FlowNode, i: number, e?: Env): Val[] => {
+        const c = fn.parent;
+        const f = c?.type === "CallExpression" && fn.key === "arguments" && fn.idx === 0 ? kid(c, "callee") : undefined;
+        const key = f?.type === "MemberExpression" ? keyName(f) : undefined;
+        if (!key || i !== (key.startsWith("reduce") ? 1 : 0)) return [];
+        const recv = () => ev(kid(f, "object"), e);
+        if (ELEMENT_CB.test(key) || key === "reduce" || key === "reduceRight")
+            return uniqBy(recv().flatMap((x) => elements(x)));
+        if (key === "then") return recv().filter((v) => v.k !== "unk");
+        return [];
+    };
+    const evalDecl = (d: FlowNode, e?: Env): Val[] => {
+        const p = d.parent;
+        if (p && d.key === "id") {
+            if (isFn(p)) return [{ k: "fn", node: p, env: e }];
+            if (/^Class/.test(p.type)) return [{ k: "cls", node: p, env: e }];
+        }
+        const slot = slotOf(d);
+        const root = slot?.root;
+        const at = root?.parent;
+        const out: Val[] = [];
+        if (slot && root && at && isFn(at) && root.key === "params") {
+            const frame = frameOf(at, e);
+            const got = slot.rest && !slot.steps.length ? undefined : frame?.arg(root.idx);
+            if (frame) {
+                if (got) {
+                    const vs = project(got, slot.steps);
+                    const sure = vs.filter((v) => v.k !== "nil");
+                    if (sure.length) return sure;
+                    // the caller's value is there but its property isn't known
+                    if (got.some((v) => v.k === "unk") && !defaultOf(d).length) return [unknown(d, e, got)];
+                }
+            } else {
+                const cb = project(callbackArg(at, root.idx, e), slot.steps);
+                if (cb.length) return cb;
+                open.add(at);
+                out.push({ ...(unknown(d) as Val & { k: "unk" }), who: at });
+            }
+            const dflt = defaultOf(d).flatMap((x) => ev(x, e));
+            // other writes to the parameter
+            for (const s of d.from)
+                if (s.type === "AssignmentExpression" || s.type === "UpdateExpression") out.push(...ev(s, e));
+            const all = [...dflt, ...out];
+            return all.length ? all : frame && !got ? [NIL] : [unknown(d, e, got)];
+        }
+        if (slot?.steps.length && at) {
+            const init =
+                at.type === "VariableDeclarator" ? kid(at, "init")
+                : at.type === "AssignmentExpression" ? kid(at, "right")
+                : undefined; // prettier-ignore
+            if (init) out.push(...project(ev(init, e), slot.steps).filter((v) => v.k !== "nil"));
+            if (!out.length) out.push(...defaultOf(d).flatMap((x) => ev(x, e)));
+        }
+        // for (const x of xs)
+        const loop = at?.type === "VariableDeclarator" ? at.parent?.parent : at;
+        if (slot && loop?.type === "ForOfStatement" && !(at?.type === "VariableDeclarator" && kid(at, "init")))
+            out.push(
+                ...project(
+                    ev(kid(loop, "right"), e).flatMap((x) => elements(x)),
+                    slot.steps
+                )
+            );
+        const assigned = evAll(d.from, e);
+        // `let u;` / `u = null` first, a value later
+        const sure = assigned.filter((v) => v.k !== "nil");
+        out.push(...(sure.length ? sure : assigned));
+        return out.length ? out : [unknown(d)];
+    };
+    const defaultOf = (d: FlowNode): FlowNode[] => {
+        const p = d.parent;
+        const r = p?.type === "AssignmentPattern" && d.key === "left" ? kid(p, "right") : undefined;
+        return r ? [r] : [];
+    };
+
+    // ---- React ------------------------------------------------------------------------------------------------------
+    const calleeName = (call: FlowNode): string | undefined => {
+        let c = kid(call, "callee");
+        while (c?.type === "SequenceExpression") c = last(kids(c, "expressions"));
+        return c?.type === "Identifier"
+            ? (c.name ?? undefined)
+            : c?.type === "MemberExpression"
+              ? keyName(c)
+              : undefined;
+    };
+    /** Nodes `n`'s value reaches by plain flow, `n` included. */
+    const reached = (n: FlowNode, max = 400): Set<FlowNode> => {
+        const seen = new Set([n]);
+        for (const x of seen) {
+            if (seen.size > max) break;
+            // through a value-preserving expression only: not `"a" + x`, not a template, not `x` read off an object
+            for (const t of x.to)
+                if (!/^(?:BinaryExpression|TemplateLiteral|UnaryExpression|CallExpression)$/.test(t.type)) seen.add(t);
+        }
+        return seen;
+    };
+    const callsOf = (n: FlowNode): FlowNode[] =>
+        [...reached(n)].flatMap((x) => (x.key === "callee" && x.parent?.type === "CallExpression" ? [x.parent] : []));
+    /** Values passed to the setter of a useState call: `[s, set] = useState()` or `d = slicedToArray(useState(), 2), set = d[1]`. */
+    const setterWrites = (call: FlowNode): Val[] => {
+        const src = call.parent?.type === "CallExpression" && call.key === "arguments" ? call.parent : call;
+        const setters: FlowNode[] = [];
+        const pat = kid(src.parent, "id");
+        if (src.parent?.type === "VariableDeclarator" && pat?.type === "ArrayPattern") {
+            const s = kids(pat, "elements").find((x) => x.idx === 1);
+            if (s) setters.push(s);
+        }
+        for (const x of reached(src))
+            if (x.key === "object" && x.parent?.type === "MemberExpression" && keyName(x.parent) === "1")
+                setters.push(x.parent);
+        return setters.flatMap(callsOf).flatMap((c) => {
+            const a = kids(c, "arguments")[0];
+            return a && isFn(a) ? returnsOf(a).flatMap((r) => ev(r)) : ev(a);
+        });
+    };
+    const contextValues = (arg: FlowNode, e?: Env): Val[] => {
+        const makers = new Set<FlowNode>();
+        const todo = [arg];
+        const seen = new Set(todo);
+        while (todo.length && seen.size < 200) {
+            const x = todo.pop()!;
+            if (x.type === "CallExpression" && calleeName(x) === "createContext") makers.add(x);
+            else for (const y of x.from) if (!seen.has(y)) (seen.add(y), todo.push(y));
+        }
+        const out: Val[] = [];
+        for (const m of makers) {
+            const before = out.length;
+            for (const x of reached(m)) {
+                const el =
+                    x.parent?.type === "MemberExpression" && x.key === "object" && keyName(x.parent) === "Provider"
+                        ? x.parent
+                        : x;
+                if (el.parent?.type !== "CallExpression" || el.key !== "arguments" || el.idx !== 0) continue;
+                const props = kids(el.parent, "arguments")[1];
+                if (props) out.push(...ev(props, e).flatMap((p) => prop(p, "value")));
+            }
+            if (out.length === before) out.push(...ev(kids(m, "arguments")[0], e));
+        }
+        return out;
+    };
+    const hook = (call: FlowNode, e?: Env): Val[] | undefined => {
+        const name = calleeName(call);
+        if (!name?.startsWith("use")) return undefined;
+        const args = kids(call, "arguments");
+        const run = (a: FlowNode | undefined): Val[] =>
+            a && isFn(a) ? returnsOf(a).flatMap((r) => ev(r, e)) : ev(a, e);
+        switch (name) {
+            case "useState": {
+                return [
+                    {
+                        k: "list",
+                        items: [
+                            args[0]
+                                ? uniqBy(
+                                      [...run(args[0]), ...setterWrites(call)].filter(
+                                          (v, _, all) => v.k !== "nil" || all.length === 1
+                                      )
+                                  )
+                                : setterWrites(call),
+                            [],
+                        ],
+                    },
+                ];
+            }
+            case "useReducer":
+                return [{ k: "list", items: [ev(args[1], e), []] }];
+            case "useRef":
+                return [{ k: "rec", props: new Map([["current", ev(args[0], e)]]), node: call }];
+            case "useMemo":
+                return run(args[0]);
+            case "useCallback":
+            case "useDeferredValue":
+                return ev(args[0], e);
+            case "useContext": {
+                const vs = args[0] ? contextValues(args[0], e) : [];
+                return vs.length ? vs : undefined;
+            }
+        }
+        return undefined;
+    };
+
+    // ---- calls -----------------------------------------------------------------------------------------------------
+    const joinUrl = (path: string, base: string): string => {
+        if (/^(?:[a-z][\w+.-]*:)?\/\//i.test(path) || !base) return path;
+        const origin = /^((?:[a-z][\w+.-]*:)?\/\/[^/]*|\uE000[^\uE001]*\uE001)/i.exec(base)?.[0] ?? "";
+        if (path.startsWith("/")) return origin + path;
+        if (path.startsWith(OPEN)) return path; // may be absolute itself
+        return base.replace(/[^/]*$/, "") + path;
+    };
+    /** `key=value&…` for `new URLSearchParams(x)` / an axios `params` object. */
+    const queryOf = (vs: Val[]): string => {
+        for (const v of vs) {
+            if (v.k === "str") return v.s.replace(/^\?/, "");
+            const es =
+                v.k === "arr" || v.k === "list"
+                    ? elements(v).map((p): [string, Val[]] => [texts(prop(p, "0"))[0] ?? "", prop(p, "1")])
+                    : entries(v);
+            const s = es
+                .filter(([k]) => k)
+                .map(([k, x]) => `${k}=${x[0] ? textOf(x[0]) : hole(`var ${k}`)}`)
+                .join("&");
+            if (s) return s;
+        }
+        return "";
+    };
+    /** `f.append(k, v)` / `.set(k, v)` / `.append` chains on the object `n` creates (FormData, URLSearchParams, Headers). */
+    const appended = (n: FlowNode, e?: Env): [string, Val[]][] => {
+        const out: [string, Val[]][] = [];
+        for (const x of [...reached(n)].sort((a, b) => a.start - b.start)) {
+            const m = x.key === "object" && x.parent?.type === "MemberExpression" ? x.parent : undefined;
+            const c = m?.key === "callee" && m.parent?.type === "CallExpression" ? m.parent : undefined;
+            if (!c || !/^(?:append|set)$/.test(keyName(m!) ?? "")) continue;
+            const [k, v] = kids(c, "arguments");
+            for (const name of texts(ev(k, e)).slice(0, 4)) out.push([name, ev(v, e)]);
+        }
+        return out;
+    };
+    const urlRecord = (href: string, node: FlowNode): Val => {
+        const [, origin = "", rest = ""] = /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*)?([\s\S]*)$/i.exec(href) ?? [];
+        return {
+            k: "rec",
+            node,
+            props: new Map<string, Val[]>([
+                ["href", [str(href)]],
+                ["origin", [str(origin)]],
+                ["pathname", [str(rest.replace(/[?#][\s\S]*$/, ""))]],
+                ["search", [str(/\?[^#]*/.exec(rest)?.[0] ?? "")]],
+            ]),
+        };
+    };
+    const withAppended = (url: Val & { k: "rec" }, e?: Env): string => {
+        const href = textOf(url);
+        // u.searchParams.set(k, v)
+        const qs: string[] = [];
+        for (const x of reached(url.node!)) {
+            const sp =
+                x.key === "object" && x.parent?.type === "MemberExpression" && keyName(x.parent) === "searchParams"
+                    ? x.parent
+                    : undefined;
+            const m = sp?.key === "object" ? sp.parent : undefined;
+            const c = m?.key === "callee" && m.parent?.type === "CallExpression" ? m.parent : undefined;
+            if (c && /^(?:append|set)$/.test(keyName(m!) ?? "")) {
+                const [k, v] = kids(c, "arguments");
+                for (const name of texts(ev(k, e)).slice(0, 4)) qs.push(`${name}=${texts(ev(v, e))[0] ?? ""}`);
+            }
+            if (m?.key === "left" || sp?.key === "left") continue;
+        }
+        return qs.length ? href + (href.includes("?") ? "&" : "?") + [...new Set(qs)].join("&") : href;
+    };
+    const evalNew = (n: FlowNode, e?: Env): Val[] => {
+        const args = kids(n, "arguments");
+        const out: Val[] = [];
+        for (const c of ev(kid(n, "callee"), e)) {
+            if (c.k === "cls" || c.k === "fn") {
+                const cfg = args[0] ? ev(args[0], e) : [];
+                if (cfg.some((v) => CLIENT_CLASS_KEYS.some((k) => prop(v, k).length)))
+                    out.push({ k: "client", config: cfg });
+                else out.push({ k: "inst", cls: c.node, node: n, env: e });
+            } else if (c.k === "unk" && c.glob) {
+                const name = c.glob;
+                if (name === "URL") {
+                    const bases = args[1] ? texts(ev(args[1], e)) : [""];
+                    for (const p of texts(ev(args[0], e))) for (const b of bases) out.push(urlRecord(joinUrl(p, b), n));
+                } else out.push({ k: "inst", glob: name, node: n, env: e });
+            } else out.push(unknown(n, e));
+        }
+        return out;
+    };
+    const literalString = (vs: Val[]): string | undefined =>
+        vs.length === 1 && vs[0].k === "str" && !vs[0].s.includes(OPEN) ? vs[0].s : undefined;
+
+    /** Methods of strings and arrays, and Object/JSON/Array statics. Undefined when `key` isn't modelled for `recv`. */
+    const builtin = (n: FlowNode, recv: Val, key: string, args: FlowNode[], e?: Env): Val[] | undefined => {
+        const a = (i: number) => ev(args[i], e);
+        if (recv.k === "unk" && recv.glob !== undefined) {
+            switch (`${recv.glob}.${key}`) {
+                case "Object.assign":
+                    return [{ k: "merge", layers: args.map((x) => (x.type === "SpreadElement" ? [] : ev(x, e))) }];
+                case "Object.freeze":
+                case "Object.seal":
+                case "Promise.resolve":
+                case "Array.from":
+                case "structuredClone":
+                    return a(0);
+                case "Object.keys":
+                    return a(0).map((v) => ({ k: "list", items: entries(v).map(([k]) => [str(k)]) }));
+                case "Object.values":
+                    return a(0).map((v) => ({ k: "list", items: entries(v).map(([, x]) => x) }));
+                case "Object.entries":
+                    return a(0).map((v) => ({
+                        k: "list",
+                        items: entries(v).map(([k, x]) => [{ k: "list", items: [[str(k)], x] } as Val]),
+                    }));
+                case "Object.fromEntries":
+                    return a(0).map((v) => ({
+                        k: "rec",
+                        props: new Map(elements(v).map((p) => [texts(prop(p, "0"))[0] ?? "", prop(p, "1")])),
+                    }));
+                case "JSON.stringify":
+                    return [{ k: "json", of: a(0) }];
+                case "JSON.parse":
+                    return a(0).flatMap((v) => (v.k === "json" ? v.of : [unknown(n, e)]));
+            }
+        }
+        if (recv.k === "arr" || recv.k === "list") {
+            const items = (): Val[][] =>
+                recv.k === "list"
+                    ? recv.items
+                    : kids(recv.node, "elements").map((x) =>
+                          x.type === "SpreadElement"
+                              ? ev(kid(x, "argument"), recv.env).flatMap((x) => elements(x))
+                              : ev(x, recv.env)
+                      );
+            if (key === "join") {
+                const sep = args[0] ? (literalString(a(0)) ?? ",") : ",";
+                const parts = items().map((i) => (i.length ? texts(i) : [""]));
+                return cross(parts.flatMap((p, i) => (i ? [[sep], p] : [p])));
+            }
+            if (key === "filter") {
+                // `.filter(Boolean)` drops empty parts; other predicates keep everything they might keep
+                const f = a(0);
+                const truthy = f.some((x) => x.k === "unk" && x.glob === "Boolean");
+                return [
+                    {
+                        k: "list",
+                        items: truthy
+                            ? items().filter((i) => i.some((x) => textOf(x) !== "" && x.k !== "nil"))
+                            : items(),
+                    },
+                ];
+            }
+            if (key === "map" || key === "flatMap") {
+                const fs = a(0).filter((f) => f.k === "fn") as { node: FlowNode; env?: Env }[];
+                if (fs.length)
+                    return [
+                        {
+                            k: "list",
+                            items: items()
+                                .slice(0, 64)
+                                .map((i, at) =>
+                                    fs.flatMap((f) =>
+                                        apply(f, (j) => (j === 0 ? i : j === 1 ? [{ k: "num", n: at }] : undefined), e)
+                                    )
+                                ),
+                        },
+                    ];
+            }
+            if (key === "concat")
+                return [
+                    {
+                        k: "list",
+                        items: [
+                            ...items(),
+                            ...args.flatMap((x) =>
+                                ev(x, e).flatMap((v) =>
+                                    v.k === "arr" || v.k === "list" ? elements(v).map((y) => [y]) : [[v]]
+                                )
+                            ),
+                        ],
+                    },
+                ];
+            if (key === "find" || key === "at" || key === "pop" || key === "shift") return elements(recv);
+            if (/^(?:slice|sort|reverse|flat|values|toSorted|toReversed)$/.test(key)) return [recv];
+            return undefined;
+        }
+        if (recv.k === "inst" && recv.glob === "URLSearchParams" && key === "toString") return [searchString(recv, e)];
+        if (recv.k === "rec" && recv.props.has("href") && /^(?:toString|toJSON)$/.test(key))
+            return [str(withAppended(recv, e))];
+        if (recv.k === "str" || recv.k === "num") {
+            const s = textOf(recv);
+            const known = !s.includes(OPEN);
+            switch (key) {
+                case "concat":
+                    return cross([[s], ...args.map((x) => texts(ev(x, e)))]);
+                case "replace":
+                case "replaceAll": {
+                    const to = args[1] && !isFn(args[1]) ? texts(a(1)) : [];
+                    const from =
+                        args[0]?.type === "RegExpLiteral" ? regex(args[0]) : args[0] ? literalString(a(0)) : undefined;
+                    if (from === undefined || !to.length || from === "") return [recv];
+                    return to.map((t) =>
+                        str(
+                            key === "replaceAll" && typeof from === "string"
+                                ? s.split(from).join(t)
+                                : s.replace(from, t.replace(/\$(?![\d&])/g, "$$$$"))
+                        )
+                    );
+                }
+                case "split": {
+                    const sep = args[0] && literalString(a(0));
+                    return known && sep !== undefined
+                        ? [{ k: "list", items: s.split(sep).map((x) => [str(x)]) }]
+                        : [recv];
+                }
+                case "toLowerCase":
+                case "toUpperCase":
+                case "trim":
+                case "trimStart":
+                case "trimEnd":
+                    return known ? [str(s[key]())] : [recv];
+                case "slice":
+                case "substring":
+                case "substr": {
+                    const ns = args.map((_, i) => a(i)[0]);
+                    if (!known || !ns.every((x) => x?.k === "num")) return [recv];
+                    return [
+                        str(
+                            (s[key] as (a: number, b?: number) => string)(
+                                ...(ns.map((x) => (x as { n: number }).n) as [number, number?])
+                            )
+                        ),
+                    ];
+                }
+            }
+            return PASS_THROUGH.test(key) || key === "at" ? [recv] : undefined;
+        }
+        return undefined;
+    };
+    const regex = (n: FlowNode): RegExp | undefined => {
+        const m = /^\/([\s\S]*)\/([a-z]*)$/.exec(g.code(n));
         try {
-            const out = await evaluate(id);
-            memo.set(id, out);
-            return out;
-        } finally {
-            onPath.delete(id);
+            return m ? new RegExp(m[1], m[2].replace(/[ys]/g, "")) : undefined;
+        } catch {
+            return undefined;
         }
     };
+    const searchString = (v: Val & { k: "inst" }, e?: Env): Val => {
+        const a = v.node && kids(v.node, "arguments")[0];
+        const init = a ? queryOf(ev(a, v.env)) : "";
+        const more = v.node ? appended(v.node, e).map(([k, x]) => `${k}=${x[0] ? textOf(x[0]) : ""}`) : [];
+        const s = [...new Set([...(init ? [init] : []), ...more])].join("&");
+        return s ? str(s) : { k: "unk", label: "var params" };
+    };
+    /** Library helpers that copy objects: objectSpread({}, a, b), extends({}, a), assign(a, b), objectSpreadProps(a, b). */
+    const isCopy = (args: Val[][]): boolean =>
+        args.length > 1 &&
+        args.every((vs) => vs.length > 0 && vs.every((v) => /^(?:obj|merge|rec|unk|nil)$/.test(v.k))) &&
+        args.some((vs) => vs.some((v) => v.k === "obj" || v.k === "merge" || v.k === "rec"));
 
-    const evaluate = async (id: string): Promise<string[]> => {
-        const type = label(id);
-        if (LITERALS.has(type)) return [String((await row(id)).value ?? "")];
-        if (type === "NullLiteral") return [""];
-        if (type === "TemplateLiteral") {
-            const quasis = await kids(id, "quasis");
-            const exprs = await kids(id, "expressions");
-            const parts: string[][] = [];
-            for (let i = 0; i < quasis.length; i++) {
-                parts.push(await values(quasis[i]));
-                if (exprs[i]) parts.push(await values(exprs[i]));
+    const evalCall = (n: FlowNode, e?: Env): Val[] => {
+        const args = kids(n, "arguments");
+        const callee = kid(n, "callee")!;
+        const key = callee.type === "MemberExpression" ? keyName(callee) : undefined;
+        const hooked = hook(n, e);
+        if (hooked) return hooked;
+        // axios.create({baseURL}), ky.extend({prefixUrl}), ofetch.create({baseURL}): before following it into the library
+        if (key === "create" || key === "extend") {
+            const cfg = args[0] ? ev(args[0], e) : [];
+            if (cfg.some((v) => CLIENT_KEYS.some((k) => prop(v, k).length))) {
+                const base = ev(kid(callee, "object"), e).flatMap((v) => (v.k === "client" ? v.config : []));
+                return [{ k: "client", config: base.length ? [{ k: "merge", layers: [base, cfg] }] : cfg }];
             }
-            return cross(parts);
         }
-        if (type === "BinaryExpression" && (await row(id)).operator === "+") {
-            const [left] = await kids(id, "left");
-            const [right] = await kids(id, "right");
-            return cross([await values(left), await values(right)]);
+        // Babel's slicedToArray(x, n): x
+        if (args.length === 2 && args[1].type === "NumericLiteral") {
+            const x = ev(args[0], e);
+            if (x.length && x.every((v) => v.k === "arr" || v.k === "list")) return x;
         }
-        // `"/a/".concat(x)`: Babel/webpack output for template literals; ordered, so it's built
-        // before the inflow union (taintwire >= 0.2 flows the receiver and arguments into the call).
-        // A `concat` that resolves to a function of the app (RETURNS_TO) is that function's result instead.
-        if (type === "CallExpression") {
-            const hooked = await hookResult(id);
-            if (hooked && hooked.length > 0) {
-                const out: string[] = [];
-                for (const h of hooked) out.push(...(await values(h)));
-                return uniq(out);
-            }
-            if ((await calleeName(id)) === "useContext") {
-                const ctx = await contextOf(id);
-                if (ctx.length > 0) return ctx;
-            }
-            const [callee] = await kids(id, "callee");
-            if (label(callee) === "MemberExpression") {
-                const [prop] = await kids(callee, "property");
-                if ((await row(prop)).name === "concat") {
-                    const returned = await inflow(id, "RETURNS_TO");
-                    if (returned.length > 0) {
-                        const out: string[] = [];
-                        for (const r of returned) out.push(...(await values(r)));
-                        return uniq(out);
+        const targets: { f: { node: FlowNode; env?: Env }; self?: () => Val[] }[] = n.callees.map((node) => ({
+            f: { node },
+        }));
+        const out: Val[] = [];
+        if (!targets.length && callee.type === "MemberExpression" && key !== undefined) {
+            const recvs = ev(kid(callee, "object"), e);
+            // `ns.key` of a linked module: the member itself has the value
+            const direct = callee.from.length ? ev(callee, e) : [];
+            for (const v of direct) if (v.k === "fn") targets.push({ f: v });
+            for (const r of targets.length ? [] : recvs) {
+                const b = builtin(n, r, key, args, e);
+                if (b) {
+                    out.push(...b);
+                    continue;
+                }
+                if (r.k === "fn" && /^(?:bind|call|apply)$/.test(key)) {
+                    if (key === "bind") out.push(r);
+                    else if (key === "call")
+                        out.push(
+                            ...apply(
+                                r,
+                                (i) => (args[i + 1] ? ev(args[i + 1], e) : undefined),
+                                e,
+                                args[0] && (() => ev(args[0], e))
+                            )
+                        );
+                    else {
+                        const list = args[1] ? ev(args[1], e) : [];
+                        const fwd =
+                            args[1]?.type === "Identifier" && args[1].name === "arguments" ? enclosingFn(n) : undefined;
+                        const outer = fwd && frameOf(fwd, e);
+                        if (fwd && !outer) open.add(fwd);
+                        out.push(
+                            ...apply(
+                                r,
+                                (i) =>
+                                    outer
+                                        ? outer.arg(i)
+                                        : fwd
+                                          ? [{ k: "unk", label: "var arg", who: fwd }]
+                                          : list.flatMap((l) => prop(l, String(i))),
+                                e,
+                                args[0] && (() => ev(args[0], e))
+                            )
+                        );
                     }
-                    const [obj] = await kids(callee, "object");
-                    const parts = [await values(obj)];
-                    for (const a of await kids(id, "arguments")) parts.push(await values(a));
-                    return cross(parts);
+                    continue;
+                }
+                const fs = prop(r, key).filter((v) => v.k === "fn") as { node: FlowNode; env?: Env }[];
+                if (fs.length) for (const f of fs) targets.push({ f, self: () => [r] });
+                else if (r.k === "unk" && PASS_THROUGH.test(key) && r.glob === undefined) out.push(r);
+            }
+        } else if (!targets.length) {
+            const name = callee.type === "Identifier" && !callee.decl ? callee.name : undefined;
+            if (name && ENCODERS.has(name) && args[0]) {
+                const enc =
+                    name === "encodeURIComponent"
+                        ? encodeURIComponent
+                        : name === "encodeURI"
+                          ? encodeURI
+                          : (s: string) => s;
+                return ev(args[0], e).map((v) => {
+                    if (v.k === "unk") return v;
+                    const s = textOf(v);
+                    return str(s.includes(OPEN) ? s : enc(s));
+                });
+            }
+            for (const v of ev(callee, e)) {
+                if (v.k === "fn") targets.push({ f: v });
+                else if (v.k === "client") out.push(v);
+            }
+        }
+        for (const { f, self } of targets.slice(0, 8)) {
+            const arg = argsOf(n, e);
+            const vals = args.length > 1 ? args.map((_, i) => arg(i) ?? []) : [];
+            if (isCopy(vals)) {
+                // a copy helper returns its first argument; anything else doesn't
+                const first = kids(f.node, "params")[0];
+                const rs = returnsOf(f.node);
+                const same =
+                    rs.length &&
+                    rs.every((r) => r.type === "Identifier" && (r.decl === first || r.name === first?.name));
+                const asg =
+                    rs.length === 0 || rs.some((r) => /\.apply\(this,\s*arguments\)$/.test(g.code(r).slice(-40)));
+                if (same || asg) {
+                    out.push({ k: "merge", layers: vals });
+                    continue;
                 }
             }
+            out.push(...apply(f, arg, e, self));
         }
-        // `o.k` / `o[0]`: the key of whatever object or array (literal, pattern source, hook) `o` is
-        if (type === "MemberExpression") {
-            const step = await keyStep(id);
-            const [obj] = await kids(id, "object");
-            if (step !== undefined && obj) {
-                const out = await project(obj, [step]);
-                if (out.length > 0) return out;
-            }
-        }
-        if (!STRUCTURAL.has(type)) {
-            const sources = await inflow(id);
-            if (sources.length > 0) {
-                const out: string[] = [];
-                for (const s of sources) out.push(...(await values(s)));
-                return uniq(out);
-            }
-            // a name declared by destructuring: `[url] = useState(x)`, `{base} = useApi()`
-            if (type === "Identifier") {
-                const pat = await patternOf(id);
-                if (pat) {
-                    const out = await project(pat.init, pat.steps);
-                    if (out.length > 0) return out;
-                }
-            }
-        }
-        return [await placeholder(id)];
+        const sure = out.filter((v) => v.k !== "nil");
+        if (sure.length) return sure;
+        return [unknown(n, e)];
     };
 
-    const contextOf = async (call: string): Promise<string[]> => {
-        const [a] = await kids(call, "arguments");
-        return a ? contextValues(a) : [];
+    // ---- expressions -----------------------------------------------------------------------------------------------
+    const evaluate = (n: FlowNode, e?: Env): Val[] => {
+        switch (n.type) {
+            case "StringLiteral":
+            case "TemplateElement":
+            case "DirectiveLiteral":
+                return [str(n.value ?? "")];
+            case "NumericLiteral":
+                return [{ k: "num", n: Number(n.value) }];
+            case "BooleanLiteral":
+                return [{ k: "bool", b: n.value === "true" }];
+            case "NullLiteral":
+                return [NIL];
+            case "TemplateLiteral": {
+                const qs = kids(n, "quasis");
+                const xs = kids(n, "expressions");
+                return cross(qs.flatMap((q, i) => (xs[i] ? [[q.value ?? ""], strings(xs[i], e)] : [[q.value ?? ""]])));
+            }
+            case "BinaryExpression": {
+                if (n.operator !== "+") return [unknown(n)];
+                const l = ev(kid(n, "left"), e);
+                const r = ev(kid(n, "right"), e);
+                if (l.length && r.length && [...l, ...r].every((v) => v.k === "num"))
+                    return l.flatMap((a) =>
+                        r.map((b): Val => ({ k: "num", n: (a as { n: number }).n + (b as { n: number }).n }))
+                    );
+                return cross([strings(kid(n, "left")!, e), strings(kid(n, "right")!, e)]);
+            }
+            case "ObjectExpression":
+                reads(e); // closes over the activation it's made in
+                return [{ k: "obj", node: n, env: e }];
+            case "ArrayExpression":
+                reads(e);
+                return [{ k: "arr", node: n, env: e }];
+            case "ClassExpression":
+                reads(e);
+                return [{ k: "cls", node: n, env: e }];
+            case "NewExpression":
+                reads(e);
+                return evalNew(n, e);
+            case "ThisExpression":
+                return thisOf(n, e);
+            case "Super": {
+                let c = n.parent;
+                while (c && !/^Class(?:Decl|Expr)/.test(c.type)) c = c.parent;
+                return ev(kid(c, "superClass"), e).flatMap((v): Val[] =>
+                    v.k === "cls" || v.k === "fn" ? [{ k: "inst", cls: v.node }] : []
+                );
+            }
+            case "ConditionalExpression":
+                return [...ev(kid(n, "consequent"), e), ...ev(kid(n, "alternate"), e)];
+            case "LogicalExpression": {
+                const l = ev(kid(n, "left"), e);
+                if (n.operator === "&&") return ev(kid(n, "right"), e);
+                const truthy = (v: Val) =>
+                    v.k === "str" ? v.s !== "" : v.k === "num" ? v.n !== 0 : v.k === "bool" ? v.b : v.k !== "nil";
+                const kept = l.filter(truthy);
+                // a left side that is certainly there hides the default
+                return kept.length &&
+                    kept.length === l.length &&
+                    kept.every((v) => v.k !== "unk" && !(v.k === "str" && v.s.startsWith(OPEN)))
+                    ? kept
+                    : [...kept, ...ev(kid(n, "right"), e)];
+            }
+            case "SequenceExpression":
+                return ev(last(kids(n, "expressions")), e);
+            case "AwaitExpression":
+            case "YieldExpression":
+                return ev(kid(n, "argument"), e);
+            case "UnaryExpression":
+                return n.operator === "void" ? [NIL] : [unknown(n)];
+            case "AssignmentExpression": {
+                const right = kid(n, "right")!;
+                if (n.operator === "=" || n.operator === "||=" || n.operator === "??=") return ev(right, e);
+                if (n.operator !== "+=") return [unknown(n)];
+                const left = kid(n, "left")!;
+                const l =
+                    left.type === "Identifier" && !left.from.length
+                        ? evAll(
+                              n.from.filter((x) => x !== right && x !== left),
+                              e
+                          ).concat(left.decl ? ev(left.decl, e) : [])
+                        : ev(left, e);
+                return cross([l.length ? texts(l) : [""], strings(right, e)]);
+            }
+            case "ParenthesizedExpression":
+            case "TSAsExpression":
+            case "TSNonNullExpression":
+            case "TSSatisfiesExpression":
+            case "TSTypeAssertion":
+                return ev(kid(n, "expression"), e);
+            case "MemberExpression": {
+                // an export of a linked module
+                if (n.from.length) {
+                    const vs = evAll(n.from, e).filter((v) => v.k !== "nil");
+                    if (vs.length) return vs;
+                }
+                const obj = kid(n, "object")!;
+                const key = keyName(n);
+                const os = ev(obj, e);
+                const picks = key === undefined && n.computed ? ev(kid(n, "property"), e) : [];
+                const ks = key !== undefined ? [key] : texts(picks).filter((k) => !k.includes(OPEN));
+                if (!ks.length) {
+                    const all = n.computed
+                        ? os.flatMap((o) =>
+                              o.k === "obj" || o.k === "rec" ? entries(o).flatMap(([, v]) => v) : elements(o)
+                          )
+                        : [];
+                    if (!all.length || all.length > 24) return [unknown(n, e, [...picks, ...os])];
+                    for (const v of picks) if (v.k === "unk" && v.who) need.add(v.who);
+                    return all;
+                }
+                const out: Val[] = [];
+                for (const o of os)
+                    for (const k of ks) {
+                        if (o.k === "rec" && o.props.has("href") && k === "href") out.push(str(withAppended(o, e)));
+                        else out.push(...prop(o, k));
+                    }
+                const sure = out.filter((v) => v.k !== "nil");
+                // the receiver may also be something unknown that has the key
+                if (!sure.length) return [unknown(n, e, os)];
+                for (const o of os) if (o.k === "inst" && o.who) need.add(o.who);
+                return sure;
+            }
+            case "CallExpression":
+                return evalCall(n, e);
+            case "Identifier": {
+                if (n.decl)
+                    return n.from.length
+                        ? evAll(
+                              n.from.map((f) => f),
+                              e
+                          )
+                        : ev(n.decl, e);
+                if (n.from.length || slotOf(n)?.root.parent) {
+                    const isDecl =
+                        n.key === "id" ||
+                        n.key === "params" ||
+                        /Pattern$|^RestElement$|Specifier$/.test(n.parent?.type ?? "") ||
+                        (n.parent?.type === "ObjectProperty" &&
+                            n.key === "value" &&
+                            n.parent.parent?.type === "ObjectPattern") ||
+                        n.key === "param" ||
+                        n.key === "local";
+                    if (isDecl) return evalDecl(n, e);
+                    if (n.from.length) return evAll(n.from, e);
+                }
+                if (n.name === "undefined") return [NIL];
+                return [{ k: "unk", label: `var ${n.name}`, glob: n.name ?? "" }];
+            }
+            default:
+                if (isFn(n)) {
+                    reads(e);
+                    return [{ k: "fn", node: n, env: e }];
+                }
+                if (/^Class/.test(n.type)) return [{ k: "cls", node: n, env: e }];
+                return n.from.length ? evAll(n.from, e) : [unknown(n)];
+        }
+    };
+    /** The strings an expression may be in a concatenation; URL and URLSearchParams objects are written out. */
+    const strings = (n: FlowNode, e?: Env): string[] => {
+        const vs = ev(n, e);
+        const out = vs.map((v) =>
+            v.k === "inst" && v.glob === "URLSearchParams"
+                ? textOf(searchString(v, e))
+                : v.k === "rec" && v.props.has("href")
+                  ? withAppended(v, e)
+                  : textOf(v)
+        );
+        return out.length ? [...new Set(out)] : [""];
+    };
+
+    // ---- callers ---------------------------------------------------------------------------------------------------
+    const siteMemo = new Map<FlowNode, CallSite[]>();
+    const callArgs = (c: FlowNode, from = 0) => kids(c, "arguments").slice(from);
+    /**
+     * The calls that may run `fn`: taintwire's CALLS edges, calls of whatever `fn` flows to (also through a wrapper such as
+     * useCallback(fn), asyncToGenerator(fn) or debounce(fn)), and `x.name()` for a function stored as `name`.
+     */
+    const callersOf = (fn: FlowNode, depth = 0): CallSite[] => {
+        if (siteMemo.has(fn)) return siteMemo.get(fn)!;
+        siteMemo.set(fn, []);
+        const out = new Map<FlowNode, CallSite>();
+        const site = (call: FlowNode, args: FlowNode[], more: Partial<CallSite> = {}) => {
+            if (!out.has(call) && call !== fn) out.set(call, { call, args, ...more });
+        };
+        for (const c of fn.callers) site(c, callArgs(c));
+        // a constructor
+        const cls = /^Class(?:Decl|Expr)/.test(fn.type)
+            ? fn
+            : fn.type === "ClassMethod" && fn.kind === "constructor"
+              ? fn.parent?.parent
+              : ownerOf(fn) === fn
+                ? fn
+                : undefined;
+        const madeBy = (c: FlowNode, hops = 0): void => {
+            for (const n of newsOf(c)) site(n, callArgs(n));
+            for (const s of hops < 5 ? (subclasses().get(c) ?? []) : []) {
+                const ctor = ctorOf(s);
+                const call = ctor && superCall(ctor);
+                if (call) site(call, callArgs(call));
+                else if (!ctor) madeBy(s, hops + 1);
+            }
+        };
+        if (cls) madeBy(cls);
+
+        // where the function value itself goes
+        const visit = (n: FlowNode, hops: number) => {
+            for (const x of reached(n)) {
+                const p = x.parent;
+                if (!p) continue;
+                if (x.key === "callee" && p.type === "CallExpression") site(p, callArgs(p));
+                else if (
+                    x.key === "object" &&
+                    p.type === "MemberExpression" &&
+                    p.key === "callee" &&
+                    p.parent?.type === "CallExpression"
+                ) {
+                    const c = p.parent;
+                    const how = keyName(p);
+                    if (how === "call") site(c, callArgs(c, 1));
+                    else if (how === "apply") {
+                        const l = kids(c, "arguments")[1];
+                        if (l?.type === "Identifier" && l.name === "arguments") site(c, [], { self: enclosingFn(c) });
+                        else if (l?.type === "ArrayExpression") site(c, kids(l, "elements"));
+                    } else if (how === "bind" && hops < 4) visit(c, hops + 1);
+                } else if (x.key === "arguments" && p.type === "CallExpression" && hops < 4) {
+                    const how = calleeName(p) ?? "";
+                    const recv = kid(p, "callee");
+                    if (
+                        recv?.type === "MemberExpression" &&
+                        (ELEMENT_CB.test(how) ||
+                            /^(?:then|catch|finally|addEventListener|on|once|push|reduce)$/.test(how))
+                    )
+                        continue;
+                    if (
+                        /^(?:setTimeout|setInterval|requestAnimationFrame|queueMicrotask|useEffect|useLayoutEffect)$/.test(
+                            how
+                        )
+                    )
+                        continue;
+                    if (x.idx === 0) visit(p, hops + 1);
+                    // useSWR(key, fetcher): the library calls the fetcher with the key
+                    else if (x.idx === 1 && !p.callees.length) {
+                        const k = kids(p, "arguments")[0];
+                        if (
+                            k &&
+                            !isFn(k) &&
+                            kids(fn, "params").length > 0 &&
+                            texts(ev(k)).some((s) => /^(?:https?:\/\/|\/|\uE000[^\uE001]*\uE001\/)\w/.test(s))
+                        )
+                            site(p, [k]);
+                    }
+                }
+            }
+        };
+        visit(fn, 0);
+
+        // stored as a property: `x.name(...)`
+        const holder =
+            fn.type === "ObjectMethod" || fn.type === "ClassMethod"
+                ? fn
+                : fn.parent && fn.key === "value" && /Property$/.test(fn.parent.type)
+                  ? fn.parent
+                  : wrapped(fn);
+        const assigned =
+            fn.parent?.type === "AssignmentExpression" && fn.key === "right" ? kid(fn.parent, "left") : undefined;
+        let name =
+            holder && fn.kind !== "constructor"
+                ? keyName(holder)
+                : assigned?.type === "MemberExpression"
+                  ? keyName(assigned)
+                  : undefined;
+        if (name === "value" && holder?.parent) {
+            const named = kids(holder.parent, "properties").find((q) => keyName(q) === "key");
+            if (named) name = literalString(ev(kid(named, "value"))) ?? name;
+        }
+        const calls = name !== undefined ? (memberCalls.get(name) ?? []) : [];
+        if (name !== undefined && calls.length && calls.length <= 600) {
+            const owner = ownerOf(fn);
+            const alone = (definedAs.get(name)?.length ?? 0) <= 1 && name.length > 2 && !COMMON_METHOD.test(name);
+            for (const c of calls) {
+                if (out.has(c) || c.callees.length) continue;
+                const m = kid(c, "callee")!;
+                const rs = ev(kid(m, "object"));
+                const hit = rs.some(
+                    (r) =>
+                        prop(r, name!).some((v) => v.k === "fn" && v.node === fn) ||
+                        (r.k === "inst" && !!r.cls && r.cls === owner)
+                );
+                if (hit || (alone && rs.every((r) => r.k === "unk" && r.glob === undefined))) site(c, callArgs(c));
+            }
+        }
+        const list = [...out.values()];
+        siteMemo.set(fn, list);
+        return list;
+    };
+    /** `{name: wrap(fn)}`: the property a wrapped function ends up in. */
+    const wrapped = (fn: FlowNode): FlowNode | undefined => {
+        let n: FlowNode | undefined = fn;
+        for (let i = 0; i < 3 && n?.key === "arguments" && n.idx === 0 && n.parent?.type === "CallExpression"; i++)
+            n = n.parent;
+        return n !== fn && n?.key === "value" && n.parent && /Property$/.test(n.parent.type) ? n.parent : undefined;
+    };
+    let news: Map<FlowNode, FlowNode[]> | undefined;
+    const newsOf = (cls: FlowNode): FlowNode[] => {
+        if (!news) {
+            news = new Map();
+            for (const n of g.ofType("NewExpression"))
+                for (const v of ev(kid(n, "callee")))
+                    if (v.k === "cls" || v.k === "fn") {
+                        if (!news.has(v.node)) news.set(v.node, []);
+                        news.get(v.node)!.push(n);
+                    }
+        }
+        return news.get(cls) ?? [];
+    };
+
+    /** `this` in the function a call site runs, when the site shows it. */
+    const receiverOf = (call: FlowNode): Val[] => {
+        const f = kid(call, "callee");
+        if (call.type === "NewExpression") return evalNew(call).filter((v) => v.k === "inst");
+        if (f?.type !== "MemberExpression" || /^(?:call|apply|bind)$/.test(keyName(f) ?? "")) return [];
+        return ev(kid(f, "object")).filter((v) => v.k === "obj" || v.k === "cls" || (v.k === "inst" && !!v.cls));
     };
 
     /**
-     * A JSON-ish rendering of `id`: an object literal (directly or the one that flows into it, or
-     * the argument of `JSON.stringify(...)`) becomes `{key: rendered}`, anything else its first value.
+     * Resolves something once per calling context. `use` evaluates what it needs with ev(); when that read a parameter
+     * of a function with known callers, it runs again for each of them, with that caller's arguments. So `req(u, m)`
+     * called as `req("/a", "GET")` and `req("/b", "POST")` gives (/a, GET) and (/b, POST), never (/a, POST).
+     * `use` returns false to stop expanding a context. `via` lists the calls that chose the context.
      */
-    const render = async (id: string, seen = new Set<string>()): Promise<unknown> => {
-        if (seen.has(id)) return "";
-        seen.add(id);
-        const type = label(id);
-        if (type === "ObjectExpression") {
-            const out: Record<string, unknown> = {};
-            for (const p of await kids(id, "properties")) {
-                if (label(p) !== "ObjectProperty") continue;
-                const [k] = await kids(p, "key");
-                const [v] = await kids(p, "value");
-                const key = await row(k);
-                out[String(key.name ?? key.value)] = await render(v, seen);
+    const perContext = <T>(
+        use: () => { value: T; texts: string[] } | undefined,
+        take: (r: T, via: FlowNode[]) => void,
+        depth = 5
+    ): void => {
+        type Ctx = { binds: Map<FlowNode, Env>; via: FlowNode[] };
+        const todo: Ctx[] = [{ binds: new Map(), via: [] }];
+        const start = total;
+        let runs = 0;
+        while (todo.length && total - start < 2 * STEPS_PER_REQUEST) {
+            const ctx = todo.shift()!;
+            binds = ctx.binds;
+            need = new Set();
+            ctxMemo = new Map();
+            const r = use();
+            if (!r) continue;
+            // only a function whose caller would change the result: its values are in it, or picked between others
+            const from = r.texts.flatMap((t) => [...t.matchAll(/\uE002(\d+)/g)].map((m) => owners[Number(m[1])]));
+            let next: { fn: FlowNode; sites: CallSite[] } | undefined;
+            if (ctx.via.length < depth && runs < MAX_CONTEXTS && total - start < STEPS_PER_REQUEST)
+                for (const fn of new Set([...from, ...need])) {
+                    if (ctx.binds.has(fn)) continue;
+                    binds = new Map();
+                    ctxMemo = new Map();
+                    const sites = callersOf(fn).filter((s) => !ctx.via.includes(s.call));
+                    if (sites.length) {
+                        next = { fn, sites };
+                        break;
+                    }
+                }
+            if (!next) {
+                binds = ctx.binds;
+                ctxMemo = new Map();
+                take(r.value, ctx.via);
+                continue;
             }
-            return out;
-        }
-        if (type === "CallExpression") {
-            const [callee] = await kids(id, "callee");
-            const [arg] = await kids(id, "arguments");
-            if (arg && (await graph.code(callee)) === "JSON.stringify") return render(arg, seen);
-        }
-        if (!STRUCTURAL.has(type)) {
-            for (const s of await inflow(id)) {
-                const r = await render(s, seen);
-                if (r !== null && typeof r === "object") return r;
+            for (const s of next.sites) {
+                if (++runs > MAX_CONTEXTS) break;
+                todo.push({ binds: new Map(ctx.binds).set(next.fn, bound(next.fn, s)), via: [...ctx.via, s.call] });
             }
         }
-        return (await values(id))[0] ?? "";
+        binds = new Map();
+        ctxMemo = new Map();
+    };
+    /** The activation of `fn` that `s` makes. */
+    const bound = (fn: FlowNode, s: CallSite): Env => {
+        const arg = (i: number): Val[] | undefined => {
+            if (s.self) {
+                const outer = binds.get(s.self);
+                if (outer) return outer.arg(i);
+                open.add(s.self);
+                oldest = 0;
+                return [{ k: "unk", label: "var arg", who: s.self }];
+            }
+            const a = s.args[i];
+            return a && (a.type === "SpreadElement" ? [unknown(a)] : ev(a));
+        };
+        return env(fn, arg, undefined, () => receiverOf(s.call));
+    };
+    /** `read` without its parameters deciding the context. */
+    const quiet = <T>(read: () => T): T => {
+        const saved = need;
+        need = new Set();
+        try {
+            return read();
+        } finally {
+            need = saved;
+        }
     };
 
-    return { query, kids, values, render };
+    /**
+     * `read` in the current context, and when it read a parameter of a function with known callers, once more for each
+     * of them (a few): for request parts that aren't worth a context of their own.
+     */
+    const acrossCallers = <T>(read: () => T): T[] => {
+        open = new Set();
+        ctxMemo = new Map();
+        const first = read();
+        const at = binds;
+        for (const fn of [...open]) {
+            binds = new Map();
+            ctxMemo = new Map();
+            const sites = callersOf(fn).slice(0, 12);
+            binds = at;
+            ctxMemo = new Map();
+            if (!sites.length) continue;
+            const out = sites.map((s) => {
+                binds = new Map(at).set(fn, bound(fn, s));
+                ctxMemo = new Map();
+                return read();
+            });
+            binds = at;
+            ctxMemo = new Map();
+            return out;
+        }
+        return [first];
+    };
+    /** What a value given as a URL requests. */
+    const urlTexts = (v: Val): string[] =>
+        v.k === "str"
+            ? [v.s]
+            : v.k === "rec" && v.props.has("href")
+              ? [withAppended(v)]
+              : v.k === "unk"
+                ? [textOf(v)]
+                : [];
+
+    /** A JSON-ish rendering of a value: object literals as objects, literals with their type, anything unknown as its placeholder. */
+    const render = (vs: Val[], depth = 0, e?: Env): unknown => {
+        const v = vs.find((x) => x.k !== "nil" && x.k !== "unk") ?? vs[0];
+        if (!v || v.k === "nil") return null;
+        if (depth > 6) return asText(textOf(v));
+        switch (v.k) {
+            case "num":
+                return v.n;
+            case "bool":
+                return v.b;
+            case "json":
+                return render(v.of, depth, e);
+            case "obj":
+            case "rec":
+            case "merge":
+                if (v.k === "rec" && v.props.has("href")) return asText(textOf(v));
+                return Object.fromEntries(
+                    entries(v)
+                        .slice(0, 200)
+                        .map(([k, x]) => [k, render(x, depth + 1, e)])
+                );
+            case "arr":
+            case "list": {
+                const items = elements(v);
+                return items.slice(0, 20).map((x) => render([x], depth + 1, e));
+            }
+            case "inst":
+                if (v.node && /^(?:FormData|URLSearchParams|Headers)$/.test(v.glob ?? ""))
+                    return formFields(v, depth, e);
+                return asText(textOf(v));
+            default:
+                return asText(textOf(v));
+        }
+    };
+    const formFields = (v: Val & { k: "inst" }, depth: number, e?: Env): Record<string, unknown> => {
+        const a = v.node && kids(v.node, "arguments")[0];
+        const init =
+            a && v.glob !== "FormData"
+                ? ev(a, v.env).flatMap((x) => (x.k === "obj" || x.k === "merge" || x.k === "rec" ? entries(x) : []))
+                : [];
+        return Object.fromEntries(
+            [...init, ...(v.node ? appended(v.node, e) : [])].map(([k, x]) => [asText(k), render(x, depth + 1, e)])
+        );
+    };
+
+    return {
+        ev,
+        prop,
+        texts,
+        strings,
+        urlTexts,
+        render,
+        perContext,
+        quiet,
+        acrossCallers,
+        reached,
+        calleeName,
+        /** Calls `<x>.key(...)`. */
+        callsNamed: (key: string) => memberCalls.get(key) ?? [],
+        /** Assignments `<x>.key = rhs`. */
+        writesOf: (key: string) => memberWrites.get(key) ?? [],
+    };
 };
+
+// Names many unrelated objects have, where a unique definition in the app says nothing about an unknown receiver.
+const COMMON_METHOD =
+    /^(?:get|set|has|delete|add|clear|call|apply|bind|then|catch|finally|next|return|throw|map|filter|forEach|reduce|find|some|every|push|pop|shift|slice|splice|concat|join|split|replace|test|exec|match|toString|valueOf|keys|values|entries|on|off|once|emit|open|close|send|abort|start|stop|run|init|create|update|remove|render|load|parse|format|append|read|write|log|warn|error|info|debug|use|request|fetch|post|put|patch|head|options)$/;

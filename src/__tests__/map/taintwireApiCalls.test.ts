@@ -1,22 +1,14 @@
 import { describe, it, expect } from "vitest";
-import * as taintwire from "@js-recon/taintwire";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { resolveApiCalls, ApiCall, withLinkedGraph } from "../../map/taintwire/apiCalls.js";
+import { resolveApiCalls, ApiCall, linkedGraph } from "../../map/taintwire/apiCalls.js";
+import { FlowGraph } from "../../map/taintwire/flowGraph.js";
 import { moduleSpans, resolveServerActions } from "../../map/taintwire/next_js/index.js";
 import { Chunks } from "../../utility/interfaces.js";
 
-const withGraph = async <T>(code: string, fn: (graph: taintwire.PookieGraph) => Promise<T>): Promise<T> => {
-    const graph = await taintwire.import(code, { filename: "app.js", parser: "babel" });
-    try {
-        return await fn(graph);
-    } finally {
-        await graph.close();
-    }
-};
-
-const resolve = (code: string): Promise<ApiCall[]> => withGraph(code, resolveApiCalls);
+const graphOf = (code: string): FlowGraph => FlowGraph.build([{ filename: "app.js", code }]);
+const resolve = (code: string): ApiCall[] => resolveApiCalls(graphOf(code));
 
 const urlsOf = (calls: ApiCall[], kind: ApiCall["kind"]): string[] =>
     calls
@@ -25,27 +17,22 @@ const urlsOf = (calls: ApiCall[], kind: ApiCall["kind"]): string[] =>
         .sort();
 
 describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
-    it("uses the result of a webpack-exported function named concat instead of string concatenation", async () => {
-        const graph = await taintwire.PookieGraph.open(":memory:", { parser: "babel" });
-        try {
-            await graph.addFiles([
-                {
-                    filename: "a.js",
-                    code: `(self.webpackChunk=self.webpackChunk||[]).push([[1],{10:(e,t,n)=>{n.d(t,{concat:()=>c});function c(x){return "/api/real"}}}]);`,
-                },
-                {
-                    filename: "b.js",
-                    code: `(self.webpackChunk=self.webpackChunk||[]).push([[2],{20:(e,t,n)=>{var r=n(10);fetch(r.concat("/ignored"));}}]);`,
-                },
-            ]);
-            expect(urlsOf(await resolveApiCalls(graph), "fetch")).toEqual(["/api/real"]);
-        } finally {
-            await graph.close();
-        }
+    it("uses the result of a webpack-exported function named concat instead of string concatenation", () => {
+        const graph = FlowGraph.build([
+            {
+                filename: "a.js",
+                code: `(self.webpackChunk=self.webpackChunk||[]).push([[1],{10:(e,t,n)=>{n.d(t,{concat:()=>c});function c(x){return "/api/real"}}}]);`,
+            },
+            {
+                filename: "b.js",
+                code: `(self.webpackChunk=self.webpackChunk||[]).push([[2],{20:(e,t,n)=>{var r=n(10);fetch(r.concat("/ignored"));}}]);`,
+            },
+        ]);
+        expect(urlsOf(resolveApiCalls(graph), "fetch")).toEqual(["/api/real"]);
     });
 
-    it("resolves fetch URLs built from literals, templates, concat, conditionals and defaults", async () => {
-        const calls = await resolve(`
+    it("resolves fetch URLs built from literals, templates, concat, conditionals and defaults", () => {
+        const calls = resolve(`
             fetch("/api/a");
             fetch(\`/api/b/\${id}\`);
             fetch("/api/c/".concat(id));
@@ -65,8 +52,8 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         ]);
     });
 
-    it("reads method, headers (through a module const) and a JSON.stringify body from fetch options", async () => {
-        const [call] = await resolve(`
+    it("reads method, headers (through a module const) and a JSON.stringify body from fetch options", () => {
+        const [call] = resolve(`
             const KEY = "k-1";
             fetch("/api/comments", {
                 method: "post",
@@ -76,11 +63,11 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         `);
         expect(call.method).toBe("POST");
         expect(call.headers).toEqual({ "Content-Type": "application/json", "X-Key": "k-1" });
-        expect(JSON.parse(call.body)).toEqual({ postId: "[var id]", n: "1" });
+        expect(JSON.parse(call.body)).toEqual({ postId: "[var id]", n: 1 });
     });
 
-    it("fans a local fetch wrapper out to every caller, and follows a fetch alias", async () => {
-        const calls = await resolve(`
+    it("fans a local fetch wrapper out to every caller, and follows a fetch alias", () => {
+        const calls = resolve(`
             function getJson(path) { return fetch("/api/v2" + path); }
             getJson("/users");
             getJson("/teams");
@@ -90,8 +77,8 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         expect(urlsOf(calls, "fetch")).toEqual(["/api/alias", "/api/v2/teams", "/api/v2/users"]);
     });
 
-    it("groups XHR open / setRequestHeader / send on one instance", async () => {
-        const calls = await resolve(`
+    it("groups XHR open / setRequestHeader / send on one instance", () => {
+        const calls = resolve(`
             const TOKEN = "t-1";
             function up(form) {
                 const xhr = new XMLHttpRequest();
@@ -106,12 +93,12 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
             urls: ["/api/upload/[var id]"],
             method: "PUT",
             headers: { "X-Token": "t-1" },
-            body: '{"a":"1"}',
+            body: '{"a":1}',
         });
     });
 
-    it("resolves HTTP-client calls and skips Map.get-style lookalikes", async () => {
-        const calls = await resolve(`
+    it("resolves HTTP-client calls and skips Map.get-style lookalikes", () => {
+        const calls = resolve(`
             const base = "/api";
             api.get(base + "/reports/" + id);
             api.post("/reports", { title: t }, { headers: { "X-Src": "web" } });
@@ -131,35 +118,35 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         expect(JSON.parse(post.body)).toEqual({ title: "[var t]" });
     });
 
-    it("finds a literal-only HTTP-client call in a graph with no other value flow", async () => {
+    it("finds a literal-only HTTP-client call in a graph with no other value flow", () => {
         // Ladybug returns no zero-hop flow path from a node type without FLOWS_TO edges.
-        const calls = await resolve('axios.get("/api/users");');
+        const calls = resolve('axios.get("/api/users");');
         expect(calls.map((c) => `${c.kind} ${c.method} ${c.urls.join(",")}`)).toEqual(["client GET /api/users"]);
     });
 
-    it("takes the body of put/patch from the second argument and the config from the third", async () => {
-        const [call] = await resolve('api.put("/api/items/1", { name: n }, { headers: { "X-A": "1" } });');
+    it("takes the body of put/patch from the second argument and the config from the third", () => {
+        const [call] = resolve('api.put("/api/items/1", { name: n }, { headers: { "X-A": "1" } });');
         expect(JSON.parse(call.body)).toEqual({ name: "[var n]" });
         expect(call.headers).toEqual({ "X-A": "1" });
     });
 
-    it("terminates on self-referencing value flow", async () => {
-        const calls = await resolve('let u = "/api/a"; u = u + "/b"; fetch(u);');
+    it("terminates on self-referencing value flow", () => {
+        const calls = resolve('let u = "/api/a"; u = u + "/b"; fetch(u);');
         expect(calls[0].urls).toContain("/api/a");
     });
 
-    it("treats $fetch (ofetch / Nuxt) like fetch", async () => {
-        const [call] = await resolve('$fetch("/api/comments", { method: "POST", body: { a: 1 } });');
-        expect(call).toMatchObject({ kind: "fetch", urls: ["/api/comments"], method: "POST", body: '{"a":"1"}' });
+    it("treats $fetch (ofetch / Nuxt) like fetch", () => {
+        const [call] = resolve('$fetch("/api/comments", { method: "POST", body: { a: 1 } });');
+        expect(call).toMatchObject({ kind: "fetch", urls: ["/api/comments"], method: "POST", body: '{"a":1}' });
     });
 
-    it("follows a fetch handed in by destructuring (SvelteKit load)", async () => {
-        const calls = await resolve("const load = async ({ params: n, fetch: t }) => t(`/api/blog/${n.slug}`);");
+    it("follows a fetch handed in by destructuring (SvelteKit load)", () => {
+        const calls = resolve("const load = async ({ params: n, fetch: t }) => t(`/api/blog/${n.slug}`);");
         expect(urlsOf(calls, "fetch")).toEqual(["/api/blog/[MemberExpression -> n.slug]"]);
     });
 
-    it("recognises compiled Nuxt useFetch calls by their $-key argument", async () => {
-        const calls = await resolve(`
+    it("recognises compiled Nuxt useFetch calls by their $-key argument", () => {
+        const calls = resolve(`
             d("/api/posts/1", { key: "p1" }, "$Qx7Lm2Np9R");
             d(\`/api/users/\${id}\`, "$Zt4Wk8Hs3V");
             notFetch("/api/x", "plain");
@@ -167,7 +154,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         expect(urlsOf(calls, "fetch")).toEqual(["/api/posts/1", "/api/users/[var id]"]);
     });
 
-    it("links every file of a directory into one graph, so a URL reaches fetch from another chunk", async () => {
+    it("links every file of a directory into one graph, so a URL reaches fetch from another chunk", () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-linked-"));
         try {
             // b.js has no sink token at all: it's still loaded, and its URL flows into a.js's fetch.
@@ -179,10 +166,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
                 path.join(dir, "b.js"),
                 `(self.webpackChunk=self.webpackChunk||[]).push([[2],{20:(e,t,n)=>{var r=n(10);r.go("/api/linked")}}]);`
             );
-            let calls: ApiCall[] = [];
-            await withLinkedGraph(dir, ["a.js", "b.js"], async (g) => {
-                calls = await resolveApiCalls(g);
-            });
+            const calls = resolveApiCalls(linkedGraph(dir, ["a.js", "b.js"]));
             expect(urlsOf(calls, "fetch")).toEqual(["/api/linked"]);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -209,18 +193,18 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         }
     });
 
-    it("drops HTTP-client 'URLs' that are text (whitespace or markup) rather than paths", async () => {
-        const calls = await resolve('const t = "<b>Hi</b> @a, see this"; cache.get(t); api.get("/api/items/" + id);');
+    it("drops HTTP-client 'URLs' that are text (whitespace or markup) rather than paths", () => {
+        const calls = resolve('const t = "<b>Hi</b> @a, see this"; cache.get(t); api.get("/api/items/" + id);');
         expect(urlsOf(calls, "client")).toEqual(["/api/items/[var id]"]);
     });
 
-    it("prefixes HTTP-client URLs with the baseURL of the create() call the client comes from", async () => {
-        const calls = await resolve('const api = axios.create({ baseURL: "/api" }); api.get("/reports/" + id);');
+    it("prefixes HTTP-client URLs with the baseURL of the create() call the client comes from", () => {
+        const calls = resolve('const api = axios.create({ baseURL: "/api" }); api.get("/reports/" + id);');
         expect(urlsOf(calls, "client")).toEqual(["/api/reports/[var id]"]);
     });
 
-    it("reads config-object calls: axios({ url, method }) and new X({ url, method })", async () => {
-        const calls = await resolve(`
+    it("reads config-object calls: axios({ url, method }) and new X({ url, method })", () => {
+        const calls = resolve(`
             axios({ url: "/api/a", method: "put", headers: { "X-A": "1" }, data: { n: 1 } });
             new Req({ url: "/api/b/" + id, method: "DELETE" });
             $.ajax({ url: "/api/c", type: "POST" });
@@ -234,17 +218,18 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
                 .map((c) => `${c.method} ${c.urls.join(",")}`)
                 .sort()
         ).toEqual(["DELETE /api/b/[var id]", "GET /api/d", "POST /api/c", "PUT /api/a"]);
-        expect(calls.find((c) => c.method === "PUT")).toMatchObject({ headers: { "X-A": "1" }, body: '{"n":"1"}' });
+        expect(calls.find((c) => c.method === "PUT")).toMatchObject({ headers: { "X-A": "1" }, body: '{"n":1}' });
     });
 
-    it("finds Next.js server actions and hints their same-module call arguments", async () => {
+    it("finds Next.js server actions and hints their same-module call arguments", () => {
         const id = "7f".padEnd(42, "a");
-        const actions = await withGraph(
-            `const save = (0, r.createServerReference)("${id}", r.callServer, void 0, r.findSourceMapURL, "saveNote");
+        const actions = resolveServerActions(
+            graphOf(
+                `const save = (0, r.createServerReference)("${id}", r.callServer, void 0, r.findSourceMapURL, "saveNote");
              save(note.title, 3);
              const other = r.createServerReference("${"40".padEnd(42, "b")}", r.callServer);
-             r.createServerReference("not-a-hash", r.callServer);`,
-            resolveServerActions
+             r.createServerReference("not-a-hash", r.callServer);`
+            )
         );
         expect(actions.map((a) => a.actionId).sort()).toEqual(["40".padEnd(42, "b"), id].sort());
         const save = actions.find((a) => a.actionId === id)!;
@@ -252,8 +237,8 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         expect(JSON.parse(save.body)).toEqual(["<string:title>", "3"]);
     });
 
-    it("resolves URLs held in React hooks (Vite output: array/object destructuring)", async () => {
-        const calls = await resolve(`
+    it("resolves URLs held in React hooks (Vite output: array/object destructuring)", () => {
+        const calls = resolve(`
             const u = (0, l.createContext)("/api/ctx-default");
             function C({ id: e }) {
                 let [t] = (0, l.useState)("/api/state"),
@@ -286,8 +271,8 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         );
     });
 
-    it("resolves useState through Babel's slicedToArray (webpack output), setter writes included", async () => {
-        const calls = await resolve(`
+    it("resolves useState through Babel's slicedToArray (webpack output), setter writes included", () => {
+        const calls = resolve(`
             function l(e, t) { return e }
             function b() {
                 var r = l((0, o.useState)("/api/state"), 1)[0],
@@ -299,7 +284,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
         expect(urlsOf(calls, "fetch").filter(Boolean)).toEqual(["/api/lazy", "/api/next", "/api/state"]);
     });
 
-    it("follows a URL into a wrapper imported from another ES-module chunk", async () => {
+    it("follows a URL into a wrapper imported from another ES-module chunk", () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tw-esm-"));
         try {
             fs.mkdirSync(path.join(dir, "_nuxt"));
@@ -311,17 +296,14 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
                 path.join(dir, "_nuxt/page.js"),
                 'import{u as oe}from"./wrap.js";oe("/api/items",{key:"k"});'
             );
-            let calls: ApiCall[] = [];
-            await withLinkedGraph(dir, ["_nuxt/wrap.js", "_nuxt/page.js"], async (g) => {
-                calls = await resolveApiCalls(g);
-            });
+            const calls = resolveApiCalls(linkedGraph(dir, ["_nuxt/wrap.js", "_nuxt/page.js"]));
             expect(urlsOf(calls, "fetch")).toEqual(["/api/items"]);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
     });
 
-    it("returns [] for code with none of the sinks", async () => {
-        expect(await resolve("const a = 1 + 2;")).toEqual([]);
+    it("returns [] for code with none of the sinks", () => {
+        expect(resolve("const a = 1 + 2;")).toEqual([]);
     });
 });

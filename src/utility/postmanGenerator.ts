@@ -1,6 +1,6 @@
 import { OpenapiOutputItem } from "./globals.js";
 import * as globalsUtil from "./globals.js";
-import replacePlaceholders from "./replaceUrlPlaceholders.js";
+import replacePlaceholders, { splitServer } from "./replaceUrlPlaceholders.js";
 
 /**
  * Postman Collection v2.1 — minimal subset of the schema we actually emit.
@@ -58,6 +58,14 @@ export const buildBodyExample = (rawBody: string): string | undefined => {
     }
 };
 
+const decode = (s: string): string => {
+    try {
+        return decodeURIComponent(s);
+    } catch {
+        return s; // a lone `%`
+    }
+};
+
 export const splitPath = (rawPath: string): { segments: string[]; query: Array<{ key: string; value: string }> } => {
     const [withoutQuery, queryString] = rawPath.split("?", 2);
     const segments = withoutQuery.split("/").filter(Boolean);
@@ -65,7 +73,7 @@ export const splitPath = (rawPath: string): { segments: string[]; query: Array<{
     if (queryString) {
         for (const part of queryString.split("&")) {
             const [k, v = ""] = part.split("=", 2);
-            if (k) query.push({ key: decodeURIComponent(k), value: decodeURIComponent(v) });
+            if (k) query.push({ key: decode(k), value: decode(v) });
         }
     }
     return { segments, query };
@@ -123,24 +131,16 @@ export const generatePostmanCollection = (items: OpenapiOutputItem[]): PMCollect
     const callsiteCounts = new Map<string, number>();
 
     for (const item of items) {
-        let rawPath = typeof item.path === "string" ? item.path : "";
-        // If path is an absolute URL, extract just the pathname so we don't
-        // prepend {{baseUrl}} to an already-complete URL.
-        try {
-            if (rawPath.startsWith("http://") || rawPath.startsWith("https://")) {
-                const u = new URL(rawPath);
-                rawPath = u.pathname + (u.search || "");
-            }
-        } catch {
-            // leave rawPath as-is if URL parsing fails
-        }
-        const normalized = replacePlaceholders(rawPath.startsWith("/") ? rawPath : `/${rawPath}`);
+        // The host of an absolute URL and an unresolved base are left out: {{baseUrl}} stands for them.
+        const { path: rawPath } = splitServer(replacePlaceholders(typeof item.path === "string" ? item.path : ""));
+        const normalized = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
         const method = typeof item.method === "string" ? item.method.toUpperCase() : "GET";
         const dedupeKey = `${method} ${normalized}`;
         const occurrenceIndex = callsiteCounts.get(dedupeKey) ?? 0;
         callsiteCounts.set(dedupeKey, occurrenceIndex + 1);
 
         const { segments, query } = splitPath(normalized);
+        for (const [key, value] of Object.entries(item.query ?? {})) query.push({ key, value: String(value) });
 
         // Items with an explicit `collectionFolder` skip path-segment-derived
         // folder hierarchy and are placed flat under a single named folder.

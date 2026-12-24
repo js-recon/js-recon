@@ -5,8 +5,8 @@ import * as taintwire from "@js-recon/taintwire";
 import { printMsg, MSG } from "../../utility/printMsg.js";
 import { listJsFiles } from "../../utility/listFiles.js";
 import * as globals from "../../utility/globals.js";
-import { looksLikeUrl, looksLikeStrictUrl } from "../../utility/urlUtils.js";
-import { makeResolver } from "./valueResolver.js";
+import { FlowGraph, FlowNode, enclosingFn, isFn, keyName, kid, kids, last } from "./flowGraph.js";
+import { asText, isOpen, isUnknown, makeResolver, openPattern, textOf, Val } from "./valueResolver.js";
 import { writeGraph } from "../../taintwire/index.js";
 
 // Same per-file cap as the legacy fetch resolver: one unit's graph is never bigger than this much source.
@@ -21,89 +21,6 @@ export const tooBigForGraph = (name: string, size: number): boolean => {
     );
     return true;
 };
-// `fetch(...)` / `$fetch(...)` (ofetch, Nuxt) and their aliases (`const f = fetch; f(...)`): the
-// unresolved global reaching a callee position through value flow. Local wrappers resolve later
-// through ARGUMENT_TO.
-const FETCH_CALLS = `
-MATCH (f:Identifier)-[:FLOWS_TO* ACYCLIC 0..6]->(callee)<-[k:SON]-(c:CallExpression)
-WHERE f.name IN ['fetch', '$fetch'] AND k.key = 'callee' AND NOT EXISTS { MATCH (f)-[:REFERS_TO]->() }
-RETURN DISTINCT c.id AS id, c.file AS file, c.line AS line`;
-
-// A `fetch` handed in by destructuring (SvelteKit `load({ fetch })`, minified to `({fetch: t}) => t(...)`):
-// the binding the pattern declares, flowing to a callee.
-const DESTRUCTURED_FETCH_CALLS = `
-MATCH (p:ObjectProperty)-[pk:SON]->(k:Identifier), (p)-[pv:SON]->(d:Identifier),
-      (d)-[:FLOWS_TO* ACYCLIC 1..6]->(callee)<-[ck:SON]-(c:CallExpression)
-WHERE pk.key = 'key' AND pv.key = 'value' AND k.name = 'fetch' AND ck.key = 'callee'
-RETURN DISTINCT c.id AS id, c.file AS file, c.line AS line`;
-
-// Nuxt's compiled `useFetch(url, opts)` / `useLazyFetch`: the compiler appends a `"$<hash>"` key
-// argument, and the composable itself is an anonymous import by then.
-const NUXT_FETCH_CALLS = `
-MATCH (c:CallExpression)-[a:SON]->(key:StringLiteral)
-WHERE a.key = 'arguments' AND a.idx > 0 AND key.value =~ '[$][A-Za-z0-9_-]{8,12}'
-  AND NOT EXISTS { MATCH (c)-[b:SON]->() WHERE b.key = 'arguments' AND b.idx > a.idx }
-RETURN DISTINCT c.id AS id, c.file AS file, c.line AS line, a.idx AS keyIdx`;
-
-// `.open()` / `.setRequestHeader()` / `.send()` on a binding that a `new XMLHttpRequest()` flows into.
-const XHR_CALLS = `
-MATCH (n:NewExpression)-[k:SON]->(x:Identifier)
-WHERE k.key = 'callee' AND x.name = 'XMLHttpRequest'
-MATCH (n)-[:FLOWS_TO* ACYCLIC 1..6]->(o:Identifier)<-[s:SON]-(m:MemberExpression)-[p:SON]->(op:Identifier),
-      (m)<-[cs:SON]-(c:CallExpression)
-WHERE s.key = 'object' AND p.key = 'property' AND cs.key = 'callee'
-  AND op.name IN ['open', 'setRequestHeader', 'send']
-RETURN DISTINCT n.id AS xhr, c.id AS id, c.file AS file, c.line AS line, c.startOffset AS pos, op.name AS op
-ORDER BY pos`;
-
-// `<obj>.<verb>(url, ...)` on anything but `this` or a string (same matcher as vue_resolveHttpClient).
-const CLIENT_CALLS = `
-MATCH (c:CallExpression)-[k:SON]->(m:MemberExpression)-[p:SON]->(v:Identifier), (m)-[o:SON]->(obj), (c)-[a:SON]->(arg)
-WHERE k.key = 'callee' AND p.key = 'property' AND o.key = 'object' AND a.key = 'arguments' AND a.idx = 0
-  AND v.name IN ['get', 'post', 'put', 'delete', 'patch', 'head', 'options']
-  AND m.props CONTAINS '"computed":false'
-  AND NOT obj.type IN ['ThisExpression', 'StringLiteral', 'TemplateLiteral']
-RETURN c.id AS id, c.file AS file, c.line AS line, v.name AS verb, obj.id AS client, arg.id AS arg`;
-
-// Client calls are kept only if a string literal containing `/` can reach their first argument:
-// the literal itself or a node at most 4 levels above it, or anything those flow into. That drops
-// the Map.get(e)-style calls that fill vendor bundles. It's computed once per graph, forward from
-// the (few) URL-ish literals: a per-call EXISTS subquery took from seconds to a minute on one graph.
-// The literals are returned on their own because Ladybug returns no zero-hop path from a node
-// type with no edges of that kind (a StringLiteral has no SON children).
-const URL_TEXT = ["StringLiteral", "TemplateElement"].map(
-    (label) => `
-MATCH (t:${label}) WHERE t.value CONTAINS '/'
-OPTIONAL MATCH (s)-[:SON*1..4]->(t)
-RETURN DISTINCT t.id AS literal, s.id AS ancestor`
-);
-
-const URL_FLOWS = `
-MATCH (s)-[:FLOWS_TO|ARGUMENT_TO|RETURNS_TO* ACYCLIC 1..8]->(x)
-WHERE s.id IN $ids
-RETURN DISTINCT x.id AS id`;
-
-// The `X.create(config)` call (axios and lookalikes) a client object flows from, for its `baseURL`.
-const CLIENT_FACTORY = (label: string) => `
-MATCH (cr:CallExpression)-[:FLOWS_TO* ACYCLIC 1..6]->(o:\`${label}\`),
-      (cr)-[k:SON]->(m:MemberExpression)-[p:SON]->(prop:Identifier)
-WHERE o.id = $id AND k.key = 'callee' AND p.key = 'property' AND prop.name = 'create'
-RETURN cr.id AS id LIMIT 1`;
-
-// A call or `new` whose first argument is an object literal with a `url` key: `axios({url, method})`,
-// `axios.request({...})`, `$.ajax({url, type})`, request-wrapper classes `new X({url, method})`.
-const CONFIG_CALLS = `
-MATCH (c)-[a:SON]->(o:ObjectExpression)-[ps:SON]->(p:ObjectProperty)-[pk:SON]->(k)
-WHERE c.type IN ['CallExpression', 'NewExpression'] AND a.key = 'arguments' AND a.idx = 0
-  AND ps.key = 'properties' AND pk.key = 'key' AND (k.name = 'url' OR k.value = 'url')
-RETURN DISTINCT c.id AS id, c.file AS file, c.line AS line, o.id AS config, p.id AS urlProp`;
-
-// An object with a `url` is an HTTP request config if it also has headers/data/body, or a `method` / `type` (jQuery)
-// that is an HTTP verb or not a literal. SvelteKit's navigation objects carry `type: "link" | "popstate" | ...`.
-const HTTP_VERB = /^(?:get|post|put|patch|delete|head|options)$/i;
-const isRequestConfig = (o: Record<string, unknown>): boolean =>
-    ["headers", "data", "body"].some((k) => k in o) ||
-    [o.method, o.type].some((m) => typeof m === "string" && (HTTP_VERB.test(m) || m.startsWith("[")));
 
 export interface ApiCall {
     kind: "fetch" | "XHR" | "client" | "config";
@@ -112,156 +29,534 @@ export interface ApiCall {
     /** The graph file (a file path relative to the scanned directory, or a module id). */
     file: string;
     line: number;
+    /** The call's offset in the file. */
+    offset: number;
+    /** URLs worth reporting (see endpointUrl), unknown parts as `[var x]` placeholders. */
     urls: string[];
     method: string;
     headers: Record<string, string>;
     body: string;
+    /** The body's media type, when the code shows it (FormData, URLSearchParams, JSON.stringify). */
+    bodyType?: string;
+    /** Query parameters given apart from the URL (axios `params`, jQuery GET `data`). */
+    query?: Record<string, unknown>;
 }
 
-const asText = (v: unknown): string =>
-    v === undefined || v === "" ? "" : typeof v === "string" ? v : JSON.stringify(v);
+const VERB = /^(?:get|post|put|patch|delete|head|options)$/i;
+const VERBS = ["get", "post", "put", "patch", "delete", "head", "options"];
+const HOLE = /\[[^\][]*\]/g;
+// `location.origin` and friends: the page's own origin, so the rest is a same-origin path.
+const SAME_ORIGIN =
+    /^\[MemberExpression -> (?:\w+\.)?location\.origin\]|^\[MemberExpression -> (?:\w+\.)?location\.protocol\]\/\/\[MemberExpression -> (?:\w+\.)?location\.host(?:name)?\]/;
 
-// Placeholders like `[call:x.method.toUpperCase()]` keep their case.
-const asMethod = (m: string | undefined): string => (!m ? "GET" : m.startsWith("[") ? m : m.toUpperCase());
+/**
+ * `raw` as an endpoint URL, or undefined when it isn't one. `lead` says how sure the call itself is a request: "known"
+ * (a fetch, XHR or HTTP client) accepts relative paths, "likely" only what looks like a URL on its own.
+ */
+export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", direct = false): string | undefined => {
+    const url = raw.trim().replace(SAME_ORIGIN, "");
+    const literal = url.replace(HOLE, "");
+    if (!literal || /[\s<>"`\\^|]/.test(literal)) return undefined;
+    if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return undefined; // data:, blob:, javascript:, ws:
+    if (/^(?:https?:)?\/\//i.test(url)) return /^(?:https?:)?\/\/(?:[\w-]|\[)/i.test(url) ? url : undefined;
+    if (url === "/") return direct ? url : undefined; // a lone "/" is usually some join helper's fallback
+    if (url.startsWith("/")) return /\w/.test(literal) || sure === "known" ? url : undefined;
+    if (url.startsWith("["))
+        return /^(?:\[[^\][]*\])+\/?[^/]*(?:\/[^/]*)*$/.test(url) &&
+            /(?:\/|\])[\w.~%-]*[A-Za-z]{2}/.test(url.replace(/^(?:\[[^\][]*\])+(?!\/)[^/]*/, "]"))
+            ? url
+            : undefined;
+    if (/^\.{0,2}\/?[\w@.~%-]+\/[^:]*$/.test(url) && sure !== "likely") return url;
+    return sure === "client" && /^[\w@.~%-]+(?:[/?][^:]*)?$/.test(url) ? url : undefined;
+};
 
-const asHeaders = (v: unknown): Record<string, string> =>
-    v !== null && typeof v === "object"
-        ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, asText(x)]))
-        : {};
-
-const asObject = (v: unknown): Record<string, unknown> =>
-    v !== null && typeof v === "object" ? (v as Record<string, unknown>) : {};
+const flat = (v: unknown): string =>
+    v === undefined || v === null ? "" : typeof v === "string" ? v : JSON.stringify(v);
 
 const withBase = (base: string, url: string): string =>
-    !base || /^https?:\/\//.test(url) ? url : `${base.replace(/\/$/, "")}/${url.replace(/^\//, "")}`;
+    !base || /^(?:https?:)?\/\//i.test(url) ? url : `${base.replace(/\/$/, "")}/${url.replace(/^\//, "")}`;
 
-/** Every fetch, XHR, HTTP-client and config-object call in a taintwire graph, with its URL variants, method, headers and body. */
-export const resolveApiCalls = async (graph: taintwire.PookieGraph): Promise<ApiCall[]> => {
-    const { query, kids, values, render } = makeResolver(graph);
+const parseObject = (s: string): Record<string, unknown> | undefined => {
+    if (!s.startsWith("{")) return undefined;
+    try {
+        return JSON.parse(s);
+    } catch {
+        return undefined;
+    }
+};
+
+/** Every request a graph's code makes: fetch, XHR, HTTP clients and request-config calls, once per calling context. */
+export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
+    const r = makeResolver(g);
+    const { ev, prop, texts, render } = r;
     const calls: ApiCall[] = [];
-    const calleeCode = async (id: string): Promise<string> => {
-        const [c] = await kids(id, "callee");
-        return c ? graph.code(c) : "";
-    };
+    // Calls already explained by a request found inside the function they run (`api.get(u)` -> its fetch).
+    const explained = new Set<FlowNode>();
+    const done = new Set<FlowNode>();
 
-    // fetch-shaped calls: (url, { method, headers, body })
-    const fetchLike = async (id: string, file: string, line: number, optionsIdx = 1): Promise<void> => {
-        const args = await kids(id, "arguments");
-        if (!args[0]) return;
-        const o = asObject(args[optionsIdx] ? await render(args[optionsIdx]) : {});
-        calls.push({
-            kind: "fetch",
-            id,
-            file,
-            line,
-            urls: await values(args[0]),
-            method: asMethod(asText(o.method)),
-            headers: asHeaders(o.headers),
-            body: asText(o.body),
-        });
-    };
-    const seen = new Set<string>();
-    for (const { id, file, line } of [...(await query(FETCH_CALLS)), ...(await query(DESTRUCTURED_FETCH_CALLS))]) {
-        if (!seen.has(id)) await fetchLike(id, file, line);
-        seen.add(id);
+    /** What a `RequestInit` / axios config / jQuery settings object says about the request. */
+    interface Opts {
+        methods: string[];
+        config: Val[];
     }
-    for (const { id, file, line, keyIdx } of await query(NUXT_FETCH_CALLS)) {
-        if (!seen.has(id)) await fetchLike(id, file, line, keyIdx > 1 ? 1 : -1);
-        seen.add(id);
-    }
-
-    // ponytail: one XHR instance's headers/body are merged into every open() on it, not split per request.
-    const xhrs = new Map<string, { opens: ApiCall[]; headers: Record<string, string>; body: string }>();
-    for (const { xhr, id, file, line, op } of await query(XHR_CALLS)) {
-        if (!xhrs.has(xhr)) xhrs.set(xhr, { opens: [], headers: {}, body: "" });
-        const inst = xhrs.get(xhr)!;
-        const args = await kids(id, "arguments");
-        if (op === "open" && args.length >= 2) {
-            const method = asMethod((await values(args[0]))[0]);
-            inst.opens.push({
-                kind: "XHR",
-                id,
-                file,
-                line,
-                urls: await values(args[1]),
-                method,
-                headers: {},
-                body: "",
-            });
-        } else if (op === "setRequestHeader" && args.length >= 2) {
-            inst.headers[(await values(args[0]))[0] ?? ""] = (await values(args[1]))[0] ?? "";
-        } else if (op === "send" && args.length > 0) {
-            inst.body = asText(await render(args[0]));
+    const propOf = (vs: Val[], ...keys: string[]): Val[] => {
+        for (const k of keys) {
+            const got = vs.flatMap((v) => prop(v, k)).filter((v) => v.k !== "nil");
+            if (got.length) return got;
         }
-    }
-    for (const { opens, headers, body } of xhrs.values()) {
-        for (const call of opens) calls.push({ ...call, headers, body });
-    }
+        return [];
+    };
+    const methodsOf = (config: Val[], dflt: string): string[] => {
+        const ms = texts(propOf(config, "method", "type", "httpMethod"));
+        const known = ms.filter((m) => VERB.test(m));
+        if (known.length) return [...new Set(known.map((m) => m.toUpperCase()))].slice(0, 4);
+        return [ms.find(isUnknown) ?? dflt];
+    };
 
-    const candidates = await query(CLIENT_CALLS);
-    const urlReachable = new Set<string>();
-    if (candidates.length > 0) {
-        for (const cypher of URL_TEXT) {
-            for (const { literal, ancestor } of await query(cypher)) {
-                urlReachable.add(literal);
-                if (ancestor) urlReachable.add(ancestor);
+    const bodyOf = (vs: Val[]): Pick<ApiCall, "body" | "bodyType"> => {
+        const v = vs.find((x) => x.k !== "nil" && x.k !== "unk") ?? vs[0];
+        if (!v || v.k === "nil") return { body: "" };
+        const body = flat(render(vs));
+        if (v.k === "json") return { body, bodyType: "application/json" };
+        if (v.k === "inst" && v.glob === "FormData") return { body, bodyType: "multipart/form-data" };
+        if (v.k === "inst" && v.glob === "URLSearchParams")
+            return { body, bodyType: "application/x-www-form-urlencoded" };
+        return { body };
+    };
+    const headersOf = (vs: Val[]): Record<string, string> => {
+        const h = render(vs);
+        return h && typeof h === "object" && !Array.isArray(h)
+            ? Object.fromEntries(Object.entries(h).map(([k, x]) => [k, flat(x)]))
+            : {};
+    };
+    const queryOf = (vs: Val[]): Record<string, unknown> | undefined => {
+        const q = render(vs);
+        return q && typeof q === "object" && !Array.isArray(q) && Object.keys(q).length
+            ? (q as Record<string, unknown>)
+            : undefined;
+    };
+    /** Several renderings of one request part (one per caller of the function its values come from) as one. */
+    const merged = <T extends object>(xs: T[]): T => Object.assign({}, ...xs.slice().reverse());
+
+    interface Request {
+        /** The URL's values and, for `new Request(url, init)`, the init that comes with it. */
+        url: Val[];
+        base?: () => string[];
+        opts: Opts;
+        body?: () => Val[];
+        headers?: () => Val[];
+        query?: () => Val[];
+    }
+    /** Resolves the request `read` describes in every calling context of `n` and records it. */
+    const emit = (
+        n: FlowNode,
+        kind: ApiCall["kind"],
+        sure: "known" | "client" | "likely",
+        read: () => Request | undefined,
+        direct = false
+    ): boolean => {
+        if (done.has(n)) return true;
+        let found = false;
+        const seen = new Set<string>();
+        const mine: { call: ApiCall; raw: Map<string, string>; open: boolean }[] = [];
+        const add = (urls: string[], req: Request, via: FlowNode[]) => {
+            const raw = new Map<string, string>(); // reported URL -> with its open holes
+            for (const u of urls) {
+                const url = endpointUrl(asText(u), sure, direct);
+                if (url) raw.set(url, u);
             }
+            const all = [...raw.keys()];
+            // `(cfg.base || "https://api") + "/x"`: the variant with the default says more than `[cfg.base]/x`
+            const tails = new Set(
+                all.filter((u) => !u.startsWith("[")).map((u) => u.replace(/^(?:https?:)?\/\/[^/]*/i, ""))
+            );
+            const kept = all.filter((u) => !(u.startsWith("[") && tails.has(u.replace(/^(?:\[[^\][]*\])+/, ""))));
+            if (!kept.length) return;
+            found = true;
+            via.forEach((c) => explained.add(c));
+            const parts = r.acrossCallers(() => ({
+                headers: headersOf(req.headers?.() ?? propOf(req.opts.config, "headers")),
+                b: bodyOf(req.body?.() ?? propOf(req.opts.config, "body", "data")),
+                query: queryOf(req.query?.() ?? propOf(req.opts.config, "params", "query", "searchParams")),
+            }));
+            const bodies = parts.map((p) => p.b).filter((b) => b.body);
+            let body = bodies[0]?.body ?? "";
+            const objs = bodies.map((b) => parseObject(b.body)).filter((b): b is Record<string, unknown> => !!b);
+            if (objs.length > 1) body = JSON.stringify(merged(objs));
+            else if (objs.length === 1) body = bodies.find((b) => parseObject(b.body))!.body;
+            const query = merged(parts.map((p) => p.query ?? {}));
+            for (const method of new Set(req.opts.methods)) {
+                const call: ApiCall = {
+                    kind, id: n.id, file: n.file, line: n.line, offset: n.start, urls: kept, method: asText(method),
+                    headers: merged(parts.map((p) => p.headers)), body,
+                    ...(body && bodies[0].bodyType && { bodyType: bodies[0].bodyType }),
+                    ...(Object.keys(query).length && { query }),
+                }; // prettier-ignore
+                const key = JSON.stringify([call.urls, call.method, call.body, call.headers, call.query]);
+                if (!seen.has(key)) mine.push({ call, raw, open: isOpen(method) });
+                seen.add(key);
+            }
+        };
+        r.perContext(
+            () => {
+                const req = read();
+                if (!req) return undefined;
+                let { opts } = req;
+                const urls: string[] = [];
+                for (const v of req.url) {
+                    if (v.k === "inst" && v.glob === "Request" && v.node) {
+                        const [u, o] = kids(v.node, "arguments");
+                        urls.push(...r.strings(u, v.env));
+                        const own = o ? ev(o, v.env) : [];
+                        if (own.length)
+                            opts = {
+                                config: [{ k: "merge", layers: [own, opts.config] }],
+                                methods: methodsOf([...opts.config, ...own], "GET"),
+                            };
+                    } else urls.push(...r.urlTexts(v));
+                }
+                const bases = r.quiet(() => req.base?.() ?? []);
+                const all = urls.flatMap((u) => (bases.length ? bases : [""]).map((b) => withBase(b, u)));
+                // options that aren't known at all may set the method
+                const config = opts.config.filter((v) => v.k === "unk").map(textOf);
+                return { value: { urls: all, req: { ...req, opts } }, texts: [...all, ...opts.methods, ...config] };
+            },
+            (x, via) => add(x.urls, x.req, via)
+        );
+        // A caller that isn't known leaves `/api[var u]` next to the `/api/users` of one that is: it says nothing more.
+        const closed = mine.flatMap(({ call, raw }) => call.urls.filter((u) => !isOpen(raw.get(u)!)));
+        for (const { call, raw, open } of mine) {
+            if (open && mine.some((m) => !m.open && m.call.urls.some((u) => call.urls.includes(u)))) continue;
+            call.urls = call.urls.filter((u) => {
+                if (!isOpen(raw.get(u)!)) return true;
+                const like = openPattern(raw.get(u)!);
+                return !closed.some((c) => like.test(c));
+            });
+            if (call.urls.length) calls.push(call);
         }
-        if (urlReachable.size > 0) {
-            for (const { id } of await query(URL_FLOWS, { ids: [...urlReachable] })) urlReachable.add(id);
+        if (found) done.add(n);
+        return found;
+    };
+    // ---- fetch -----------------------------------------------------------------------------------------------------
+    const isFetch = (v: Val) => v.k === "unk" && (v.glob === "fetch" || v.glob === "$fetch");
+    const fetchLike = (c: FlowNode, optsAt = 1, sure: "known" | "likely" = "known") => {
+        const args = kids(c, "arguments");
+        if (!args[0]) return;
+        emit(
+            c,
+            "fetch",
+            sure,
+            () => {
+                const config = args[optsAt] ? ev(args[optsAt]) : [];
+                return {
+                    url: ev(args[0]),
+                    base: () => texts(propOf(config, "baseURL")),
+                    opts: { config, methods: methodsOf(config, "GET") },
+                };
+            },
+            args[0].type === "StringLiteral"
+        );
+    };
+    const fetchCalls = new Set<FlowNode>();
+    const allCalls = g.ofType("CallExpression");
+    for (const id of g.ofType("Identifier")) {
+        if (id.name !== "fetch" && id.name !== "$fetch") continue;
+        // the host global, `window.fetch`, or `{fetch: f}` handed in by a framework (SvelteKit's load({fetch}))
+        let from: FlowNode | undefined;
+        if (id.key === "property" && id.parent!.type === "MemberExpression" && !id.parent!.computed) {
+            if (ev(id.parent!).some(isFetch)) from = id.parent;
+        } else if (id.key === "key" && id.parent?.type === "ObjectProperty") {
+            if (id.parent.parent?.type === "ObjectPattern") {
+                const v = kid(id.parent, "value");
+                from = v?.type === "AssignmentPattern" ? kid(v, "left") : v;
+            }
+        } else if (!id.decl && ev(id).some(isFetch)) from = id;
+        if (!from) continue;
+        const todo = [from];
+        const seen = new Set(todo);
+        const push = (x: FlowNode | undefined) => x && !seen.has(x) && seen.size < 3000 && (seen.add(x), todo.push(x));
+        while (todo.length) {
+            const x = todo.pop()!;
+            r.reached(x).forEach(push);
+            const p = x.parent;
+            if (x.key === "callee" && p?.type === "CallExpression") fetchCalls.add(p);
+            else if (
+                x.key === "object" &&
+                p?.type === "MemberExpression" &&
+                p.key === "callee" &&
+                keyName(p) === "bind"
+            )
+                push(p.parent);
+            else if (x.key === "arguments" && p?.type === "CallExpression")
+                for (const f of p.callees) {
+                    const param = kids(f, "params")[x.idx];
+                    push(param?.type === "AssignmentPattern" ? kid(param, "left") : param);
+                }
         }
     }
-    for (const { id, file, line, verb, client, arg } of candidates) {
-        if (!urlReachable.has(arg)) continue;
-        const args = await kids(id, "arguments");
-        // Drops Map.get / Headers.delete / EventBus.post lookalikes before they're logged, and keys
-        // made only of placeholders around a `/` (`${a}/${b}`), which looksLikeUrl alone accepts.
-        // Text that only has a `/` (`"<b>Hi</b> there"`) reaches Map/WeakMap .get() in framework code through linked
-        // chunks: a URL has no raw whitespace, `<`, `>` or `"` outside placeholders.
-        let urls = (await values(args[0])).filter((u) => {
-            const literal = u.replace(/\[[^\]]*\]/g, "");
-            return looksLikeUrl(u) && /\w/.test(literal) && !/[\s<>"]/.test(literal);
-        });
-        if (urls.length === 0) continue;
-        const [factory] = await query(CLIENT_FACTORY(client.slice(0, client.lastIndexOf("_"))), { id: client });
-        if (factory) {
-            const [config] = await kids(factory.id, "arguments");
-            const base = config ? asText(asObject(await render(config)).baseURL) : "";
-            urls = urls.map((u) => withBase(base, u));
-        }
-        const hasBody = verb === "post" || verb === "put" || verb === "patch";
-        const config = args[hasBody ? 2 : 1];
-        calls.push({
-            kind: "client",
-            id,
-            file,
-            line,
-            urls,
-            method: verb.toUpperCase(),
-            headers: config ? asHeaders(asObject(await render(config)).headers) : {},
-            body: hasBody && args[1] ? asText(await render(args[1])) : "",
-        });
+    for (const c of allCalls) {
+        const f = kid(c, "callee");
+        if (
+            f?.type === "MemberExpression" &&
+            !fetchCalls.has(c) &&
+            /fetch$/i.test(keyName(f) ?? "") &&
+            ev(f).some(isFetch)
+        )
+            fetchCalls.add(c);
+    }
+    for (const c of fetchCalls) fetchLike(c);
+
+    // Nuxt's compiled `useFetch(url, opts)` / `useLazyFetch`: the compiler appends a `"$<hash>"` key argument, and the
+    // composable itself is an anonymous import by then.
+    for (const c of allCalls) {
+        const args = kids(c, "arguments");
+        const tail = last(args);
+        if (args.length > 1 && tail!.type === "StringLiteral" && /^\$[\w-]{8,12}$/.test(tail!.value ?? ""))
+            fetchLike(c, args.length > 2 ? 1 : -1);
     }
 
-    for (const { id, file, line, config, urlProp } of await query(CONFIG_CALLS)) {
-        if (seen.has(id)) continue;
-        const [urlValue] = await kids(urlProp, "value");
-        const o = asObject(await render(config));
-        // A request config carries more than a url (`{url, method}`, `$.ajax({url, type})`). Framework runtimes pass
-        // navigation state as `{url, params, route, ...}`, and with cross-chunk flow the app's route paths reach it.
-        if (!isRequestConfig(o) && !/\.(?:request|ajax)$/.test(await calleeCode(id))) continue;
-        calls.push({
-            kind: "config",
-            id,
-            file,
-            line,
-            urls: urlValue ? await values(urlValue) : [],
-            method: asMethod(asText(o.method ?? o.type)),
-            headers: asHeaders(o.headers),
-            body: asText(o.data ?? o.body),
-        });
+    // ---- XMLHttpRequest, sendBeacon --------------------------------------------------------------------------------
+    /** Calls `<same receiver>.key(...)`: same variable, or same property of the same object expression in the same function. */
+    const siblings = (c: FlowNode, key: string): FlowNode[] => {
+        const o = kid(kid(c, "callee"), "object")!;
+        const same = (x: FlowNode): boolean =>
+            o.type === "Identifier"
+                ? !!o.decl && x.decl === o.decl
+                : x.type === o.type &&
+                  g.code(x) === g.code(o) &&
+                  x.file === o.file &&
+                  (o.type !== "ThisExpression" || enclosingFn(x) === enclosingFn(c));
+        return r.callsNamed(key).filter((d) => same(kid(kid(d, "callee"), "object")!));
+    };
+    for (const c of r.callsNamed("open")) {
+        const [m, u] = kids(c, "arguments");
+        if (!u) continue;
+        const recv = ev(kid(kid(c, "callee"), "object"));
+        if (
+            !recv.some((v) => v.k === "inst" && v.glob === "XMLHttpRequest") &&
+            !texts(ev(m)).some((x) => /^(?:GET|POST|PUT|PATCH|DELETE|HEAD)$/i.test(x))
+        )
+            continue;
+        // shortcut: a receiver used for two requests shares its headers and body between them
+        const headers = () =>
+            siblings(c, "setRequestHeader").map((h): [string, Val[]] => {
+                const [k, v] = kids(h, "arguments");
+                return [asText(texts(ev(k))[0] ?? ""), ev(v)];
+            });
+        emit(
+            c,
+            "XHR",
+            "known",
+            () => ({
+                url: ev(u),
+                opts: { config: [], methods: methodsOf([{ k: "rec", props: new Map([["method", ev(m)]]) }], "GET") },
+                headers: () => [{ k: "rec", props: new Map(headers()) }],
+                body: () => siblings(c, "send").flatMap((s) => ev(kids(s, "arguments")[0])),
+            }),
+            u.type === "StringLiteral"
+        );
+    }
+    for (const c of r.callsNamed("sendBeacon")) {
+        const [u, d] = kids(c, "arguments");
+        if (u)
+            emit(
+                c,
+                "fetch",
+                "known",
+                () => ({ url: ev(u), opts: { config: [], methods: ["POST"] }, body: () => ev(d) }),
+                u.type === "StringLiteral"
+            );
     }
 
+    // ---- HTTP clients ----------------------------------------------------------------------------------------------
+    // `axios.defaults.baseURL = x`, when the app sets only one
+    const defaults = r
+        .writesOf("baseURL")
+        .filter((w) => w.obj.type === "MemberExpression" && keyName(w.obj) === "defaults");
+    const defaultBase = defaults.length === 1 ? texts(ev(defaults[0].rhs)) : [];
+    const baseOf = (recv: Val[]): string[] => {
+        const own = recv.flatMap((v) =>
+            v.k === "client" ? texts(propOf(v.config, "baseURL", "baseUrl", "prefixUrl")) : []
+        );
+        return own.length ? own : defaultBase;
+    };
+    /** A Map, cache, Headers, URLSearchParams...: something with `.has()`/`.set()`, or a host object that isn't a client. */
+    const isCollection = (obj: FlowNode, recv: Val[]): boolean => {
+        if (recv.some((v) => v.k === "inst" && v.glob && !/axios|http/i.test(v.glob))) return true;
+        const key = obj.type === "MemberExpression" ? keyName(obj) : undefined;
+        const same = (x: FlowNode) =>
+            obj.type === "Identifier"
+                ? x.decl === obj.decl && x.name === obj.name
+                : key !== undefined && x.type === "MemberExpression" && keyName(x) === key && x.file === obj.file;
+        return ["has", "set", "clear", "keys", "entries", "getAll", "append"].some((k) =>
+            r.callsNamed(k).some((d) => same(kid(kid(d, "callee"), "object")!))
+        );
+    };
+    /** How the result is used: a request's is awaited or chained, a lookup's is read, compared or tested right away. */
+    const usage = (c: FlowNode): "async" | "sync" | "open" => {
+        const p = c.parent;
+        if (!p) return "open";
+        if (p.type === "AwaitExpression" || p.type === "YieldExpression") return "async";
+        if (p.type === "MemberExpression" && c.key === "object")
+            return /^(?:then|catch|finally|pipe|subscribe|toPromise|unwrap|json|text|blob|done|fail|always|success|error)$/.test(
+                keyName(p) ?? ""
+            )
+                ? "async"
+                : "sync";
+        if (
+            p.type === "UnaryExpression" ||
+            p.type === "BinaryExpression" ||
+            p.type === "TemplateLiteral" ||
+            p.type === "SpreadElement" ||
+            p.key === "test" ||
+            c.key === "test" ||
+            c.key === "callee"
+        )
+            return "sync";
+        if (p.type === "LogicalExpression") return c.key === "left" ? "sync" : "open";
+        return "open";
+    };
+    const isClientVal = (v: Val) =>
+        v.k === "client" || (v.k === "unk" && /^(?:axios|jQuery|\$|ky|superagent)$/.test(v.glob ?? ""));
+    for (const verb of [...VERBS, ...VERBS.map((v) => v.toUpperCase())])
+        for (const c of r.callsNamed(verb)) {
+            const args = kids(c, "arguments");
+            const obj = kid(kid(c, "callee"), "object")!;
+            if (!args[0] || explained.has(c) || isFn(args[0]) || /^(?:StringLiteral|TemplateLiteral)$/.test(obj.type))
+                continue;
+            // cheap: nothing URL-like can come from these
+            if (/^(?:NumericLiteral|BooleanLiteral|ThisExpression|NullLiteral)$/.test(args[0].type)) continue;
+            const recv = ev(obj);
+            const client = recv.some(isClientVal);
+            // `this` is only a client inside a class
+            if (obj.type === "ThisExpression" && !recv.some((v) => v.k === "inst" && v.cls)) continue;
+            // the app's own method, with no request found inside it
+            const own =
+                !!c.callees.length || recv.some((v) => v.k !== "unk" && prop(v, verb).some((x) => x.k === "fn"));
+            if (!client && isCollection(obj, recv)) continue;
+            const use = usage(c);
+            if (!client && use === "sync") continue;
+            const hasBody = /^(?:post|put|patch)$/i.test(verb);
+            // (req, res) => ... is a route handler
+            const handler = args.slice(1).find(isFn);
+            if (handler && !client && kids(handler, "params").length > 1) continue;
+            const upper = verb !== verb.toLowerCase(); // openapi-fetch: client.POST("/x", {params: {query}, body})
+            const at = upper ? 1 : hasBody ? 2 : 1;
+            const sure = client ? "client" : use === "async" && !own ? "known" : "likely";
+            const method = verb.toUpperCase();
+            const read = (): Request | undefined => {
+                const a = ev(args[0]);
+                // generated SDKs: client.get({url: "/pets/{id}", ...options})
+                const inUrl = propOf(a, "url");
+                if (inUrl.length)
+                    return { url: inUrl, base: () => baseOf(ev(obj)), opts: { config: a, methods: [method] } };
+                if (a.every((v) => v.k !== "str" && v.k !== "rec" && v.k !== "unk" && v.k !== "inst")) return undefined;
+                const config = args[at] && !isFn(args[at]) ? ev(args[at]) : [];
+                return {
+                    url: a.filter((v) => v.k === "str" || v.k === "rec" || v.k === "unk"),
+                    base: () => baseOf(ev(obj)),
+                    opts: { config, methods: [method] },
+                    body: () =>
+                        hasBody && !upper
+                            ? args[1] && !isFn(args[1])
+                                ? ev(args[1])
+                                : []
+                            : propOf(config, "data", "body", "json"),
+                    ...(upper && { query: () => propOf(propOf(config, "params"), "query") }),
+                };
+            };
+            emit(c, "client", sure, read, args[0].type === "StringLiteral" && (client || use === "async"));
+        }
+
+    // ---- request configs -------------------------------------------------------------------------------------------
+    // `f({url, method, ...})`: axios, axios.request, $.ajax, wrapper classes. An object with a `url` is a request config if
+    // it also has headers/data/body or an HTTP verb: framework runtimes pass navigation state as `{url, params, route}`.
+    const isConfig = (o: FlowNode): boolean => {
+        const ps = kids(o, "properties");
+        const at = (k: string) => ps.find((p) => p.type === "ObjectProperty" && keyName(p) === k);
+        if (!at("url")) return false;
+        if (["headers", "data", "body"].some(at)) return true;
+        return ["method", "type"].some(
+            (k) => at(k) && texts(ev(kid(at(k), "value"))).some((t) => VERB.test(t) || t.startsWith("\uE000"))
+        );
+    };
+    for (const o of g.ofType("ObjectExpression")) {
+        if (!kids(o, "properties").some((p) => keyName(p) === "url")) continue;
+        const strong = isConfig(o);
+        for (const x of r.reached(o)) {
+            const c =
+                x.key === "arguments" && x.idx === 0 && /^(?:Call|New)Expression$/.test(x.parent?.type ?? "")
+                    ? x.parent!
+                    : undefined;
+            if (!c || done.has(c) || explained.has(c)) continue;
+            const name = r.calleeName(c) ?? "";
+            if (VERBS.includes(name.toLowerCase()) && kid(c, "callee")?.type === "MemberExpression") continue; // above
+            if (!strong && !/^(?:request|ajax)$/.test(name)) continue;
+            emit(c, "config", "known", () => {
+                const config = ev(x);
+                return {
+                    url: propOf(config, "url"),
+                    base: () =>
+                        [
+                            ...texts(propOf(config, "baseURL", "baseUrl")),
+                            ...baseOf(ev(kid(c, "callee")).concat(ev(kid(kid(c, "callee"), "object")))),
+                        ].slice(0, 2),
+                    opts: { config, methods: methodsOf(config, "GET") },
+                    ...(name === "ajax" &&
+                        methodsOf(config, "GET")[0] === "GET" && {
+                            body: () => [],
+                            query: () => propOf(config, "data"),
+                        }),
+                };
+            });
+        }
+    }
+
+    // ---- url-first calls of a client: axios("/x", {...}), $.ajax("/x", {...}), $.getJSON("/x"), request("GET", "/x") ------
+    for (const c of allCalls) {
+        const args = kids(c, "arguments");
+        if (!args.length || done.has(c) || explained.has(c) || c.callees.length) continue;
+        const name = r.calleeName(c) ?? "";
+        const f = kid(c, "callee")!;
+        if (f.type === "MemberExpression" && name === "getJSON") {
+            emit(c, "client", "client", () => ({
+                url: ev(args[0]),
+                opts: { config: [], methods: ["GET"] },
+                query: () => (args[1] && !isFn(args[1]) ? ev(args[1]) : []),
+            }));
+            continue;
+        }
+        if (
+            f.type === "MemberExpression" &&
+            name === "request" &&
+            args[1] &&
+            args[0].type === "StringLiteral" &&
+            VERB.test(args[0].value ?? "")
+        ) {
+            emit(c, "client", "known", () => {
+                const config = args[2] ? ev(args[2]) : [];
+                return {
+                    url: ev(args[1]),
+                    base: () => baseOf(ev(kid(f, "object"))),
+                    opts: { config, methods: [args[0].value!.toUpperCase()] },
+                };
+            });
+            continue;
+        }
+        // an unresolved callee given a URL and options with an HTTP verb
+        if (
+            args.length < 2 ||
+            !/^(?:StringLiteral|TemplateLiteral|BinaryExpression|CallExpression|Identifier)$/.test(args[0].type)
+        )
+            continue;
+        const opts = args[1].type === "ObjectExpression" ? args[1] : undefined;
+        const verb = opts && kids(opts, "properties").find((p) => keyName(p) === "method");
+        if (!verb || !texts(ev(kid(verb, "value"))).some((t) => VERB.test(t))) continue;
+        emit(c, "client", "likely", () => {
+            const config = ev(args[1]);
+            return { url: ev(args[0]), base: () => baseOf(ev(f)), opts: { config, methods: methodsOf(config, "GET") } };
+        });
+    }
     return calls;
 };
 
@@ -273,16 +568,29 @@ export interface GraphUnit {
     code: () => string;
 }
 
+/** The objects two bodies stand for as one, or undefined when they set the same field to different known values. */
+const mergeBodies = (a: string, b: string): string | undefined => {
+    if (a === b || !b) return a;
+    if (!a) return b;
+    const [x, y] = [parseObject(a), parseObject(b)];
+    if (!x || !y) return a.startsWith("[") && !x ? b : b.startsWith("[") && !y ? a : undefined;
+    const known = (v: unknown) => typeof v !== "string" || !v.startsWith("[");
+    for (const k of Object.keys(y))
+        if (k in x && known(x[k]) && known(y[k]) && JSON.stringify(x[k]) !== JSON.stringify(y[k])) return undefined;
+    const merged = { ...y, ...x };
+    for (const k of Object.keys(y)) if (k in x && !known(x[k])) merged[k] = y[k];
+    return JSON.stringify(merged);
+};
+
 /**
- * Prints each call and registers every URL variant that passes the legacy filters (strict for
- * fetch/XHR/config objects, placeholder-tolerant for HTTP clients) with the OpenAPI collector.
- * Returns how many URLs were registered.
+ * Prints each call and registers its URLs with the OpenAPI collector: one item per method and URL, with what its call
+ * sites send combined, unless their bodies differ (GraphQL operations). Returns how many items were registered.
  */
 export const emitApiCalls = (
     calls: ApiCall[],
     locate: (call: ApiCall) => { chunkId: string; functionFile: string; label: string }
 ): number => {
-    let emitted = 0;
+    const items = new Map<string, globals.OpenapiOutputItem[]>();
     for (const call of calls) {
         const { chunkId, functionFile, label } = locate(call);
         printMsg(MSG.Info, `[+] Found ${call.kind} call in ${label}`);
@@ -293,23 +601,34 @@ export const emitApiCalls = (
         if (Object.keys(call.headers).length > 0) printMsg(MSG.Run, `    Headers: ${JSON.stringify(call.headers)}`);
         if (call.body) printMsg(MSG.Run, `    Body: ${call.body}`);
 
-        const urlFilter = call.kind === "client" ? looksLikeUrl : looksLikeStrictUrl;
         for (const url of new Set(call.urls)) {
-            if (!urlFilter(url)) continue;
-            emitted++;
-            globals.addOpenapiOutput({
+            const key = `${call.method} ${url}`;
+            if (!items.has(key)) items.set(key, []);
+            const same = items.get(key)!.find((i) => mergeBodies(i.body, call.body) !== undefined);
+            if (same) {
+                same.body = mergeBodies(same.body, call.body)!;
+                same.bodyType ??= call.bodyType;
+                same.headers = { ...call.headers, ...same.headers };
+                if (call.query) same.query = { ...call.query, ...same.query };
+                continue;
+            }
+            items.get(key)!.push({
                 url,
                 method: call.method,
                 path: url,
                 headers: call.headers,
                 body: call.body,
+                ...(call.bodyType && { bodyType: call.bodyType }),
+                ...(call.query && { query: call.query }),
                 chunkId,
                 functionFile,
                 functionFileLine: call.line,
             });
         }
     }
-    return emitted;
+    const all = [...items.values()].flat();
+    all.forEach((i) => globals.addOpenapiOutput(i));
+    return all.length;
 };
 
 /**
@@ -340,24 +659,20 @@ export const withLinkedUnits = async (
     }
 };
 
-/** withLinkedUnits() over the files `names`, relative to `directory`. */
-export const withLinkedGraph = (
-    directory: string,
-    names: string[],
-    use: (graph: taintwire.PookieGraph) => Promise<void>
-): Promise<void> =>
-    withLinkedUnits(
-        names.map((f) => {
-            const file = path.join(directory, f);
-            return { name: f, size: fs.statSync(file).size, code: () => fs.readFileSync(file, "utf-8") };
-        }),
-        use
+/** Links the files `names`, relative to `directory`, into one in-memory graph (see withLinkedUnits for why one). */
+export const linkedGraph = (directory: string, names: string[]): FlowGraph =>
+    FlowGraph.build(
+        names
+            .map((f) => path.join(directory, f))
+            .map((file, i) => ({ file, filename: names[i], size: fs.statSync(file).size }))
+            .filter((u) => !tooBigForGraph(u.filename, u.size))
+            .map((u) => ({ filename: u.filename, code: fs.readFileSync(u.file, "utf-8") }))
     );
 
 /**
  * taintwire counterpart of the legacy directory-scan resolvers (vue_resolveFetch, vue_resolveXhr,
  * vue_resolveHttpClient), used for React, Vue/Nuxt, Svelte/Astro and Angular: loads every JS file
- * under `directory` into one linked taintwire graph, finds the calls with Cypher and registers each
+ * under `directory` into one linked taintwire graph, finds the calls and registers each
  * URL variant with the OpenAPI output collector.
  */
 const taintwire_resolveApiCalls = async (directory: string, frameworkName: string): Promise<void> => {
@@ -371,10 +686,7 @@ const taintwire_resolveApiCalls = async (directory: string, frameworkName: strin
         return;
     }
 
-    const calls: ApiCall[] = [];
-    await withLinkedGraph(directory, files, async (graph) => {
-        calls.push(...(await resolveApiCalls(graph)));
-    });
+    const calls = resolveApiCalls(linkedGraph(directory, files));
 
     const emitted = emitApiCalls(calls, (call) => {
         const functionFile = path.join(directory, call.file);

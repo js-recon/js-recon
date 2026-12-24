@@ -1,39 +1,17 @@
 import fs from "fs";
 import path from "path";
-import * as taintwire from "@js-recon/taintwire";
 import { printMsg, MSG } from "../../../utility/printMsg.js";
 import * as globals from "../../../utility/globals.js";
 import { Chunk, Chunks } from "../../../utility/interfaces.js";
 import { isNextJsFrameworkChunk } from "../../babel-legacy/next_js/resolveFetch.js";
 import { buildImportedBy, routeForChunk } from "../../babel-legacy/next_js/resolveServerActions.js";
-import { ApiCall, emitApiCalls, resolveApiCalls, withLinkedGraph } from "../apiCalls.js";
-import { makeResolver } from "../valueResolver.js";
-
-// `createServerReference(actionId, callServer, …, actionName)`: called directly, as
-// `X.createServerReference(...)`, or as `(0, X.createServerReference)(...)`. One fixed-shape pattern
-// per callee form, anchored on the identifier: a single pattern with a variable-length SON hop
-// joined every call with every string argument first and took minutes on a 360 KB graph.
-const SERVER_ACTIONS = [
-    `MATCH (c:CallExpression)-[k:SON]->(i:Identifier)
-     WHERE i.name = 'createServerReference' AND k.key = 'callee'
-     RETURN c.id AS id, c.file AS file, c.line AS line`,
-    `MATCH (c:CallExpression)-[k:SON]->(m:MemberExpression)-[pk:SON]->(i:Identifier)
-     WHERE i.name = 'createServerReference' AND pk.key = 'property' AND k.key = 'callee'
-     RETURN c.id AS id, c.file AS file, c.line AS line`,
-    `MATCH (c:CallExpression)-[k:SON]->(:SequenceExpression)-[e:SON]->(m:MemberExpression)-[pk:SON]->(i:Identifier)
-     WHERE i.name = 'createServerReference' AND pk.key = 'property' AND e.key = 'expressions' AND k.key = 'callee'
-     RETURN c.id AS id, c.file AS file, c.line AS line`,
-];
-
-// Where the action reference is called: the createServerReference(...) result flowing to a callee.
-const ACTION_CALLS = `
-MATCH (r:CallExpression)-[:FLOWS_TO* ACYCLIC 1..6]->(callee)<-[k:SON]-(c:CallExpression)
-WHERE r.id = $id AND k.key = 'callee'
-RETURN c.id AS id, c.file AS file, c.line AS line LIMIT 1`;
+import { ApiCall, emitApiCalls, linkedGraph, resolveApiCalls } from "../apiCalls.js";
+import { FlowGraph, FlowNode, kids } from "../flowGraph.js";
+import { asText, makeResolver, textOf } from "../valueResolver.js";
 
 export interface ServerAction {
-    /** The createServerReference call's node id. */
-    id: string;
+    /** The createServerReference call's offset in `file`. */
+    offset: number;
     /** The graph file the action is defined in. */
     file: string;
     line: number;
@@ -41,7 +19,7 @@ export interface ServerAction {
     actionName?: string;
     /** JSON array of argument hints (`<string:name>` or a literal), "" when no call site was found. */
     body: string;
-    call?: { id: string; file: string; line: number };
+    call?: { offset: number; file: string; line: number };
 }
 
 // Same hint format as the legacy resolver: literals as-is, anything unresolved as `<string:name>`.
@@ -56,25 +34,29 @@ const hint = (value: string | undefined): string => {
  * Every `createServerReference(...)` in a taintwire graph, with its call-site argument hints when
  * the reference is called in the same module (cross-module calls aren't followed).
  */
-export const resolveServerActions = async (graph: taintwire.PookieGraph): Promise<ServerAction[]> => {
-    const { query, kids, values } = makeResolver(graph);
+export const resolveServerActions = (graph: FlowGraph): ServerAction[] => {
+    const { ev, reached, calleeName } = makeResolver(graph);
+    const first = (n: FlowNode | undefined) => (n ? ev(n).map((v) => asText(textOf(v)))[0] : undefined);
+    const literal = (n: FlowNode | undefined) => (n?.type === "StringLiteral" ? (n.value ?? undefined) : undefined);
     const actions: ServerAction[] = [];
-    for (const cypher of SERVER_ACTIONS) {
-        for (const { id, file, line } of await query(cypher)) {
-            const args = await kids(id, "arguments");
-            const actionId = args[0]?.startsWith("StringLiteral_") ? (await values(args[0]))[0] : "";
-            if (!/^[0-9a-f]{40,}$/i.test(actionId)) continue;
-            const name = args[4]?.startsWith("StringLiteral_") ? (await values(args[4]))[0] : undefined;
-            const [call] = await query(ACTION_CALLS, { id });
-            let body = "";
-            if (call) {
-                const hints: string[] = [];
-                for (const a of await kids(call.id, "arguments")) hints.push(hint((await values(a))[0]));
-                if (hints.length > 0) body = JSON.stringify(hints);
-            }
-            const site = call && { id: call.id, file: call.file, line: call.line };
-            actions.push({ id, file, line, actionId, actionName: name, body, call: site });
-        }
+    // createServerReference(actionId, callServer, …, actionName): direct, `X.createServerReference(...)` or `(0, X.c)(...)`
+    for (const c of graph.ofType("CallExpression")) {
+        if (calleeName(c) !== "createServerReference") continue;
+        const args = kids(c, "arguments");
+        const actionId = literal(args[0]) ?? "";
+        if (!/^[0-9a-f]{40,}$/i.test(actionId)) continue;
+        // where the reference is called: its result flowing to a callee
+        const site = [...reached(c)].find((x) => x.key === "callee" && x.parent?.type === "CallExpression")?.parent;
+        const hints = site ? kids(site, "arguments").map((a) => hint(first(a))) : [];
+        actions.push({
+            offset: c.start,
+            file: c.file,
+            line: c.line,
+            actionId,
+            actionName: literal(args[4]),
+            body: hints.length > 0 ? JSON.stringify(hints) : "",
+            call: site && { offset: site.start, file: site.file, line: site.line },
+        });
     }
     return actions;
 };
@@ -117,17 +99,11 @@ const moduleAt = (spans: Map<string, ModuleSpan[]>, file: string, offset: number
     return best?.chunk;
 };
 
-const startOffset = async (graph: taintwire.PookieGraph, id: string): Promise<number> => {
-    const label = id.slice(0, id.lastIndexOf("_"));
-    const [r] = await graph.query(`MATCH (n:\`${label}\`) WHERE n.id = $id RETURN n.startOffset AS o`, { id });
-    return Number(r?.o ?? -1);
-};
-
 /**
  * taintwire counterpart of the legacy Next.js resolvers (resolveFetch, resolveAxios,
  * resolveNewRequest, resolveServerActions): loads the chunk files the modules of `chunks` come from
  * into one linked taintwire graph, so values flow between modules through the webpack/Turbopack
- * registry, finds fetch / XHR / HTTP-client / config-object calls and Server Actions with Cypher,
+ * registry, finds fetch / XHR / HTTP-client / config-object calls and Server Actions,
  * maps each back to the module it's in and registers it with the OpenAPI output collector.
  */
 const taintwire_next = async (chunks: Chunks, directory: string): Promise<void> => {
@@ -143,28 +119,26 @@ const taintwire_next = async (chunks: Chunks, directory: string): Promise<void> 
     const calls: ApiCall[] = [];
     const actions: ServerAction[] = [];
     let dropped = 0;
-    const rekey = async (graph: taintwire.PookieGraph, id: string, file: string): Promise<string | undefined> => {
-        const chunk = moduleAt(spans, file, await startOffset(graph, id));
-        if (!chunk || isNextJsFrameworkChunk(chunk.code)) return undefined;
-        return chunk.id;
+    const moduleOf = (at: { file: string; offset: number }): string | undefined => {
+        const chunk = moduleAt(spans, at.file, at.offset);
+        return !chunk || isNextJsFrameworkChunk(chunk.code) ? undefined : chunk.id;
     };
-    await withLinkedGraph(directory, files, async (graph) => {
-        for (const call of await resolveApiCalls(graph)) {
-            const mod = await rekey(graph, call.id, call.file);
-            if (mod === undefined) dropped++;
-            else calls.push({ ...call, file: mod });
+    const graph = linkedGraph(directory, files);
+    for (const call of resolveApiCalls(graph)) {
+        const mod = moduleOf(call);
+        if (mod === undefined) dropped++;
+        else calls.push({ ...call, file: mod });
+    }
+    for (const action of resolveServerActions(graph)) {
+        const mod = moduleOf(action);
+        if (mod === undefined) {
+            dropped++;
+            continue;
         }
-        for (const action of await resolveServerActions(graph)) {
-            const mod = await rekey(graph, action.id, action.file);
-            if (mod === undefined) {
-                dropped++;
-                continue;
-            }
-            const callMod = action.call && (await rekey(graph, action.call.id, action.call.file));
-            const call = action.call && callMod !== undefined ? { ...action.call, file: callMod } : undefined;
-            actions.push({ ...action, file: mod, call });
-        }
-    });
+        const callMod = action.call && moduleOf(action.call);
+        const call = action.call && callMod !== undefined ? { ...action.call, file: callMod } : undefined;
+        actions.push({ ...action, file: mod, call });
+    }
     if (dropped > 0) printMsg(MSG.Info, `[i] Skipped ${dropped} call(s) in Next.js runtime code`);
 
     const emitted = emitApiCalls(calls, (call) => {
