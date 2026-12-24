@@ -181,7 +181,12 @@ describe("generateOpenapiV3Spec", () => {
             description: "Not resolved from the code: [call:Number()]",
             "x-unresolved": true,
         });
+    });
+
+    it("says nothing about responses it can't know", () => {
+        const op = generateOpenapiV3Spec([makeItem({ path: "/a", method: "GET" })], {}).paths["/a"]["get"];
         expect(Object.keys(op.responses)).toEqual(["200", "default"]);
+        for (const r of Object.values(op.responses)) expect(r.content).toEqual({ "*/*": { schema: {} } });
     });
 
     it("includes tags when collectionFolder is set on item", () => {

@@ -33,6 +33,7 @@ export interface RequestBody {
 
 export interface Response {
     description: string;
+    content?: { [mediaType: string]: { schema: Schema | Record<string, never> } };
 }
 
 export interface Server {
@@ -158,6 +159,9 @@ const schemaOf = (value: any, depth = 0): Schema => {
     if (isPlaceholder(value)) schema["x-unresolved"] = true;
     return schema;
 };
+
+/** Without `content` a response is declared to have no body. */
+const ANY_BODY = { "*/*": { schema: {} } };
 
 const serverOf = (url: string): Server => {
     const names = [...url.matchAll(/\{([^{}]+)\}/g)].map((m) => m[1]);
@@ -293,8 +297,12 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
             responses: {
                 "200": {
                     description: "Successful response. The actual response will vary.",
+                    content: ANY_BODY,
                 },
-                default: { description: "Any other response. Responses can't be known from the client's code." },
+                default: {
+                    description: "Any other response. Responses can't be known from the client's code.",
+                    content: ANY_BODY,
+                },
             },
             tags: item.collectionFolder
                 ? [item.collectionFolder]
