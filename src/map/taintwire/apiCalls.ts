@@ -185,7 +185,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         if (done.has(n)) return true;
         let found = false;
         const seen = new Set<string>();
-        const mine: { call: ApiCall; raw: Map<string, string>; open: boolean }[] = [];
+        const mine: { call: ApiCall; raw: Map<string, string>; open: boolean; via: FlowNode[] }[] = [];
         const add = (urls: string[], req: Request, via: FlowNode[]) => {
             const raw = new Map<string, string>(); // reported URL -> with its open holes
             for (const u of urls) {
@@ -229,7 +229,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                     ...(Object.keys(query).length && { query }),
                 }; // prettier-ignore
                 const key = JSON.stringify([call.urls, call.method, call.body, call.headers, call.query]);
-                if (!seen.has(key)) mine.push({ call, raw, open: isOpen(method) });
+                if (!seen.has(key)) mine.push({ call, raw, open: isOpen(method), via });
                 seen.add(key);
             }
         };
@@ -267,13 +267,18 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             n
         );
         // A caller that isn't known leaves `/api[var u]` next to the `/api/users` of one that is: it says nothing more.
-        const closed = mine.flatMap(({ call, raw }) => call.urls.filter((u) => !isOpen(raw.get(u)!)));
-        for (const { call, raw, open } of mine) {
+        // But `/runs/${id}` of a method nobody calls is not a guess at the `/runs/batch` of another method.
+        const closed = mine.flatMap(({ call, raw, via }) =>
+            call.urls.filter((u) => !isOpen(raw.get(u)!)).map((u) => ({ u, via }))
+        );
+        for (const { call, raw, open, via } of mine) {
+            const own = via.length > 0 && kids(via[via.length - 1], "arguments").some((a) => buildsPath(a));
+            const samePath = (other: FlowNode[]) => via.slice(0, -1).every((c, i) => other[i] === c);
             if (open && mine.some((m) => !m.open && m.call.urls.some((u) => call.urls.includes(u)))) continue;
             call.urls = call.urls.filter((u) => {
                 if (!isOpen(raw.get(u)!)) return true;
                 const like = openPattern(raw.get(u)!);
-                return !closed.some((c) => like.test(c));
+                return own || !closed.some((c) => samePath(c.via) && like.test(c.u));
             });
             if (call.urls.length) calls.push(call);
         }
@@ -646,6 +651,17 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         );
     return calls.sort((a, b) => (a.file === b.file ? a.offset - b.offset : a.file < b.file ? -1 : 1));
 };
+
+/** Whether an argument puts a value into a path: `/runs/${id}`, {url: "/runs/" + id}. */
+const buildsPath = (n: FlowNode, depth = 0): boolean =>
+    (n.type === "TemplateLiteral" && kids(n, "expressions").length > 0) ||
+    (n.type === "BinaryExpression" && n.operator === "+") ||
+    (n.type === "ObjectExpression" &&
+        depth < 2 &&
+        kids(n, "properties").some((p) => {
+            const v = kid(p, "value");
+            return !!v && buildsPath(v, depth + 1);
+        }));
 
 /** Something to load into a graph: a file, or a bundler module. */
 export interface GraphUnit {

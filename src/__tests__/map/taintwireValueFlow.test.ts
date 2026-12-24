@@ -625,6 +625,14 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /api[MemberExpression -> e.entity]/export", "GET /search", "GET /users"]);
     });
 
+    it("keeps the path of a method nobody calls next to a literal one of another method", () => {
+        expect(
+            reqs(`
+            class Api { constructor(o) { this.base = o.url; } send(u, o) { return fetch(this.base + u, o); } run(id) { return this.send(\`/runs/\${id}\`); } batch() { return this.send("/runs/batch"); } }
+            new Api({ url: "https://h.example" }).batch();`)
+        ).toEqual(["GET https://h.example/runs/[var id]", "GET https://h.example/runs/batch"]);
+    });
+
     it("applies writes to the pathname and search of a URL", () => {
         expect(
             reqs(`
