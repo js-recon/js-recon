@@ -189,4 +189,107 @@ describe("taintwire request sinks", () => {
         ]);
         expect(resolveApiCalls(g).map((c) => c.urls)).toEqual([["/ok"]]);
     });
+
+    it("keeps a glued file name on an unknown base, and drops URLs that name nothing", () => {
+        expect(
+            reqs(
+                `fetch(cfg.base + "Worker.json"); fetch("/" + x); fetch(\`http://\${h}:\${Number(p)}\`); fetch(\`\${o}?a=1\`);`
+            )
+        ).toEqual(["GET [MemberExpression -> cfg.base]Worker.json"]);
+    });
+});
+
+describe("taintwire value resolution: what the caller passes", () => {
+    it("doesn't take an unset variable for an empty path segment", () => {
+        expect(
+            reqs(`
+            function C() { const [id, set] = useState(""), [f] = useState(""); pick(set);
+                fetch(\`/docs/\${id}/v1/\${f}.yaml\`); fetch("/users/" + id + "/posts"); fetch("/items/".concat(id));
+                const file = f.endsWith(".yml") ? f : f + ".yml"; fetch("/specs/" + file); }
+            fetch("/list" + (q ? "/" + q : "")); fetch(\`/opt/\${q ? "a" : ""}\`);
+        `)
+        ).toEqual([
+            "GET /docs/[var id]/v1/[var f].yaml",
+            "GET /items/[var id]",
+            "GET /list",
+            "GET /list/[var q]",
+            "GET /opt/",
+            "GET /opt/a",
+            "GET /specs/[var f].yml",
+            "GET /users/[var id]/posts",
+        ]);
+    });
+
+    it("applies a conditional method only to the callers that meet it", () => {
+        expect(
+            reqs(`
+            function call(path, opts) { const o = { headers: {} }; if (null != opts && opts.body) { o.method = "POST"; o.body = JSON.stringify(opts.body) } return fetch("/api/auth" + path, o); }
+            call("/csrf"); call("/session", {}); call("/_log", { body: { a: 1 } });
+        `)
+        ).toEqual(["GET /api/auth/csrf", "GET /api/auth/session", "POST /api/auth/_log"]);
+    });
+
+    it("picks a conditional's branch, and ES5 defaults, by the caller's arguments", () => {
+        expect(
+            reqs(`
+            const send = (u, body) => fetch(u, { method: body ? "POST" : "GET", body });
+            send("/a"); send("/b", { x: 1 });
+            function g(u) { var o = arguments.length > 1 && void 0 !== arguments[1] ? arguments[1] : {}; return fetch(u, o); }
+            g("/c"); g("/d", { method: "PUT" });
+        `)
+        ).toEqual(["GET /a", "GET /c", "POST /b", "PUT /d"]);
+    });
+
+    it("gives both methods when the condition isn't known", () => {
+        expect(reqs(`const o = {}; if (flag) o.method = "DELETE"; fetch("/x", o);`)).toEqual(["DELETE /x", "GET /x"]);
+    });
+
+    it("ignores an empty fallback base when the client has another", () => {
+        expect(
+            reqs(
+                `const c = axios.create({ baseURL: env.API ?? (dev ? "" : "https://a.example.com/v1") }); c.get("/orders");`
+            )
+        ).toEqual(["GET https://a.example.com/v1/orders"]);
+    });
+
+    it("joins doubled slashes without taking the first segment for a host", () => {
+        expect(reqs(`const b = "" ; const f = (p) => fetch(\`\${b}/\${p}\`); f("/orders/" + id);`)).toEqual([
+            "GET /orders/[var id]",
+        ]);
+    });
+
+    it("keeps the instances of a hook that returns request functions apart", () => {
+        expect(
+            reqs(`
+            function useApi(base) { const run = (m, p = "") => fetch("/api" + base + p, { method: m });
+                return { get: (p) => run("GET", p), del: (p) => run("DELETE", p) }; }
+            function A() { const users = useApi("/users"), { del } = useApi("/teams"); users.get("/" + id); del("/" + tid); }
+        `)
+        ).toEqual(["DELETE /api/teams/[var tid]", "GET /api/users/[var id]"]);
+    });
+});
+
+describe("taintwire client receivers", () => {
+    it("tells a client from a map held under the same property name of something else", () => {
+        expect(
+            reqs(`
+            const get = (t, e) => (e && (o.params = e), l.a.get("https://api.example.com" + t, o));
+            get("/shops"); cache.a.set("k", 1); cache.a.get("/not/a/request");
+        `)
+        ).toEqual(["GET https://api.example.com/shops"]);
+    });
+
+    it("doesn't make requests of other calls by adding the default base", () => {
+        expect(
+            reqs(
+                `axios.defaults.baseURL = "/v1"; q.delete("b"); mods.get(path); axios.get("/a"); this.fetch("/slugs/" + s + ".json");`
+            )
+        ).toEqual(["GET /slugs/[var s].json", "GET /v1/a"]);
+    });
+
+    it("accepts a space inside a rooted path of a known client", () => {
+        expect(reqs(`async function f() { await api.post("/articles/ " + id + "/hide"); }`)).toEqual([
+            "POST /articles/ [var id]/hide",
+        ]);
+    });
 });

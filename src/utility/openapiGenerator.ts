@@ -189,13 +189,21 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
     // being silently dropped. OpenAPI paths are opaque strings so a `#N` suffix
     // is preserved by tools that key on it.
     const callsiteCounts = new Map<string, number>();
+    const templates = new Map<string, string>();
 
     for (const item of items) {
         const { server, path: urlPath } = splitServer(
             replacePlaceholders(typeof item.path === "string" ? item.path : "")
         );
         const [pathOnly, queryString = ""] = urlPath.split("#")[0].split(/\?([\s\S]*)/);
-        const basePathKey = pathOnly.startsWith("/") ? pathOnly : `/${pathOnly}`;
+        const ownPathKey = (pathOnly.startsWith("/") ? pathOnly : `/${pathOnly}`).replace(
+            /[\s"<>\\^`|[\]]/g,
+            encodeURIComponent
+        );
+        // OpenAPI takes `/users/{a}` and `/users/{b}` for one path: the first names are kept
+        const template = ownPathKey.replace(/\{[^{}]+\}/g, "{}");
+        const basePathKey = templates.get(template) ?? ownPathKey;
+        templates.set(template, basePathKey);
         const VALID_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options", "trace"]);
         const rawMethod = typeof item.method === "string" ? item.method.toLowerCase() : "";
         const methodIsValid = VALID_METHODS.has(rawMethod);
@@ -283,8 +291,15 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
             operationObject.description = [note, locationDescription].filter(Boolean).join("\n");
         }
 
-        if (server && server !== originOf(globalsUtil.getTargetUrl() ?? ""))
-            operationObject.servers = [serverOf(server)];
+        const target = globalsUtil.getTargetUrl();
+        const origin = originOf(target ?? "");
+        const servers = [...new Set((item.servers ?? [server]).map((s) => (s === origin ? undefined : s)))];
+        if (servers.some((s) => s)) operationObject.servers = servers.map((s) => serverOf(s ?? (target || "/")));
+        const bases = servers.filter((s) => s?.startsWith("{"));
+        if (bases.length > 0) {
+            const note = `Base URL not resolved from the code: ${bases.join(", ")}`;
+            operationObject.description = [operationObject.description, note].filter(Boolean).join("\n");
+        }
 
         const auth = Object.entries(item.headers || {}).find(([name]) => name.toLowerCase() === "authorization")?.[1];
         const scheme = /^(bearer|basic)\b/i.exec(String(auth ?? ""))?.[1].toLowerCase();

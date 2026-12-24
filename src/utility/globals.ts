@@ -549,6 +549,8 @@ export interface OpenapiOutputItem {
     bodyType?: string;
     /** Query parameters given apart from the URL (axios `params`, jQuery GET `data`). */
     query?: Record<string, unknown>;
+    /** Every server the call sites of `path` use, as in splitServer(); undefined is the target. */
+    servers?: (string | undefined)[];
     chunkId: string;
     functionFile: string;
     functionFileLine: number;

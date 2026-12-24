@@ -4,7 +4,7 @@ import { printMsg, MSG } from "../../utility/printMsg.js";
 
 /** A node of taintwire's graph with its edges as references. `?.` calls and members have the plain type name. */
 export interface FlowNode {
-    id: string;
+    id: number;
     type: string;
     file: string;
     start: number;
@@ -46,6 +46,13 @@ const PLAIN: Record<string, string> = {
     OptionalCallExpression: "CallExpression",
 };
 
+// Most nodes have no edges of most kinds: one shared empty list for those.
+const NONE: FlowNode[] = [];
+const link = (n: FlowNode, list: "kids" | "from" | "to" | "callees" | "callers", x: FlowNode) => {
+    if (n[list] === NONE) n[list] = [x];
+    else n[list].push(x);
+};
+
 /**
  * taintwire's linked graph of a set of files, held in memory. Same nodes and edges as a PookieGraph (both come from
  * flattenFiles()), without the LadybugDB load: value resolution is all point lookups, which took 35 ms each through
@@ -60,17 +67,26 @@ export class FlowGraph {
         const g = new FlowGraph();
         const read = (code: string) => parse(code, PARSER_OPTIONS as object);
         const units: [unknown, string][] = [];
+        const bad: string[] = [];
         for (const { filename, code } of files) {
             try {
                 units.push([read(code), filename]);
                 g.sources.set(filename, code);
             } catch (e) {
-                printMsg(MSG.Warn, `[!] Skipping ${filename}: ${(e as Error).message}`);
+                bad.push(`${filename}: ${(e as Error).message}`);
             }
         }
-        const { nodes, rels, evals } = flattenFiles(units as never, { parse: read as never });
+        if (bad.length)
+            printMsg(
+                MSG.Warn,
+                `[!] Skipped ${bad.length} file(s) that don't parse, e.g. ${bad.slice(0, 3).join("; ")}`
+            );
+        // keepProps: taintwire versions without it fill every row's props, which only costs memory
+        const { nodes, rels, evals } = flattenFiles(units as never, { parse: read, keepProps: WITH_PROPS } as never);
+        units.length = 0; // the ASTs
         for (const e of evals) g.sources.set(e.filename, e.code);
 
+        let ids = 0;
         const byId = new Map<string, FlowNode>();
         for (const [type, rows] of nodes) {
             const t = PLAIN[type] ?? type;
@@ -79,7 +95,7 @@ export class FlowGraph {
             for (const r of rows) {
                 const p = WITH_PROPS.has(type) ? JSON.parse(r.props as string) : {};
                 const n: FlowNode = {
-                    id: r.id as string,
+                    id: ++ids,
                     type: t,
                     file: r.file as string,
                     start: Number(r.startOffset),
@@ -93,13 +109,13 @@ export class FlowGraph {
                     isStatic: p.static === true,
                     key: "",
                     idx: -1,
-                    kids: [],
-                    from: [],
-                    to: [],
-                    callees: [],
-                    callers: [],
+                    kids: NONE,
+                    from: NONE,
+                    to: NONE,
+                    callees: NONE,
+                    callers: NONE,
                 };
-                byId.set(n.id, n);
+                byId.set(r.id as string, n);
                 list.push(n);
             }
             nodes.delete(type); // the rows are the bulk of the memory
@@ -121,16 +137,16 @@ export class FlowGraph {
             b.parent = a;
             b.key = e.key;
             b.idx = e.idx;
-            a.kids.push(b);
+            link(a, "kids", b);
         });
         each("FLOWS_TO", (a, b) => {
-            a.to.push(b);
-            b.from.push(a);
+            link(a, "to", b);
+            link(b, "from", a);
         });
         each("REFERS_TO", (a, b) => (a.decl = b));
         each("CALLS", (a, b) => {
-            a.callees.push(b);
-            b.callers.push(a);
+            link(a, "callees", b);
+            link(b, "callers", a);
         });
         // SON edges arrive grouped by node type
         for (const n of byId.values()) if (n.kids.length > 1) n.kids.sort((x, y) => x.start - y.start || x.idx - y.idx);

@@ -132,7 +132,9 @@ export const generatePostmanCollection = (items: OpenapiOutputItem[]): PMCollect
 
     for (const item of items) {
         // The host of an absolute URL and an unresolved base are left out: {{baseUrl}} stands for them.
-        const { path: rawPath } = splitServer(replacePlaceholders(typeof item.path === "string" ? item.path : ""));
+        const { server, path: rawPath } = splitServer(
+            replacePlaceholders(typeof item.path === "string" ? item.path : "")
+        );
         const normalized = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
         const method = typeof item.method === "string" ? item.method.toUpperCase() : "GET";
         const dedupeKey = `${method} ${normalized}`;
@@ -181,7 +183,7 @@ export const generatePostmanCollection = (items: OpenapiOutputItem[]): PMCollect
             } else {
                 request.body = { mode: "none" };
             }
-            const descParts: string[] = [];
+            const descParts: string[] = server ? [`Base URL in the code: ${server}`] : [];
             if (item.functionFile) {
                 descParts.push(`Found in ${item.functionFile}:${item.functionFileLine}`);
             }
@@ -266,7 +268,7 @@ export const generatePostmanCollection = (items: OpenapiOutputItem[]): PMCollect
         // For plain endpoints that share a path/method, a #N counter is kept.
         const leafName = leaf || segments[segments.length - 1] || "/";
         const disambig = item.summary ? ` (${item.summary})` : occurrenceIndex > 0 ? ` #${occurrenceIndex + 1}` : "";
-        const descParts: string[] = [];
+        const descParts: string[] = server ? [`Base URL in the code: ${server}`] : [];
         if (item.functionFile) {
             descParts.push(`Defined in chunk ${item.chunkId} at ${item.functionFile}:${item.functionFileLine}`);
         }

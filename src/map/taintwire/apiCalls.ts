@@ -5,6 +5,7 @@ import * as taintwire from "@js-recon/taintwire";
 import { printMsg, MSG } from "../../utility/printMsg.js";
 import { listJsFiles } from "../../utility/listFiles.js";
 import * as globals from "../../utility/globals.js";
+import replacePlaceholders, { splitServer } from "../../utility/replaceUrlPlaceholders.js";
 import { FlowGraph, FlowNode, enclosingFn, isFn, keyName, kid, kids, last } from "./flowGraph.js";
 import { asText, isOpen, isUnknown, makeResolver, openPattern, textOf, Val } from "./valueResolver.js";
 import { writeGraph } from "../../taintwire/index.js";
@@ -24,8 +25,6 @@ export const tooBigForGraph = (name: string, size: number): boolean => {
 
 export interface ApiCall {
     kind: "fetch" | "XHR" | "client" | "config";
-    /** The call's node id in the graph. */
-    id: string;
     /** The graph file (a file path relative to the scanned directory, or a module id). */
     file: string;
     line: number;
@@ -54,20 +53,36 @@ const SAME_ORIGIN =
  * (a fetch, XHR or HTTP client) accepts relative paths, "likely" only what looks like a URL on its own.
  */
 export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", direct = false): string | undefined => {
-    const url = raw.trim().replace(SAME_ORIGIN, "");
+    const url = raw
+        .trim()
+        .replace(SAME_ORIGIN, "")
+        // `//users/1` is a path joined with an empty base, not a host
+        .replace(/^\/\/(?=[\w-]+(?:\/|$))(?!localhost\b)/, "/")
+        .replace(/^\.(?=\/)/, "");
     const literal = url.replace(HOLE, "");
-    if (!literal || /[\s<>"`\\^|]/.test(literal)) return undefined;
+    if (/[\t\n\r<>"`\\^|]/.test(literal)) return undefined;
+    if (literal.includes(" ") && (sure === "likely" || !/^(?:https?:\/)?\/[\w-]/.test(url))) return undefined;
     if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return undefined; // data:, blob:, javascript:, ws:
-    if (/^(?:https?:)?\/\//i.test(url)) return /^(?:https?:)?\/\/(?:[\w-]|\[)/i.test(url) ? url : undefined;
-    if (url === "/") return direct ? url : undefined; // a lone "/" is usually some join helper's fallback
-    if (url.startsWith("/")) return /\w/.test(literal) || sure === "known" ? url : undefined;
-    if (url.startsWith("["))
-        return /^(?:\[[^\][]*\])+\/?[^/]*(?:\/[^/]*)*$/.test(url) &&
-            /(?:\/|\])[\w.~%-]*[A-Za-z]{2}/.test(url.replace(/^(?:\[[^\][]*\])+(?!\/)[^/]*/, "]"))
-            ? url
-            : undefined;
-    if (/^\.{0,2}\/?[\w@.~%-]+\/[^:]*$/.test(url) && sure !== "likely") return url;
-    return sure === "client" && /^[\w@.~%-]+(?:[/?][^:]*)?$/.test(url) ? url : undefined;
+    const [, host = "", rest] = /^((?:https?:)?\/\/[^/?#]*|(?:\[[^\][]*\])+)?([^]*)$/i.exec(url)!;
+    const cut = rest.search(/[?#]/);
+    // servers read `//` and `/./` as `/`
+    const path = (cut < 0 ? rest : rest.slice(0, cut)).replace(/(?<!:)\/(?:\.?\/)+/g, "/");
+    const words = path.replace(HOLE, "");
+    const clean = host + path + (cut < 0 ? "" : rest.slice(cut));
+    if (/^(?:https?:)?\/\//i.test(host)) {
+        if (!/\/\/[\w[-]/.test(host)) return undefined;
+        return /\w/.test(words) || /\w/.test(host.replace(HOLE, "").replace(/^https?:/i, "")) ? clean : undefined;
+    }
+    if (host) {
+        // a base that isn't known: the rest has to name something
+        const glued = !path.startsWith("/");
+        const named = glued && sure !== "known" ? words.replace(/^[^/]*/, "") : words;
+        return (glued ? /[A-Za-z]\w/ : /[A-Za-z]/).test(named) ? clean : undefined;
+    }
+    if (path === "/") return direct ? clean : undefined; // a lone "/" is usually some join helper's fallback
+    if (path.startsWith("/")) return /\w/.test(words) ? clean : undefined;
+    if (/^(?:\.\.\/)?[\w@.~%-]+\/[^:]*$/.test(path) && sure !== "likely") return clean;
+    return sure === "client" && /^[\w@.~%-]+$/.test(path) ? clean : undefined;
 };
 
 const flat = (v: unknown): string =>
@@ -107,7 +122,10 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         return [];
     };
     const methodsOf = (config: Val[], dflt: string): string[] => {
-        const ms = texts(propOf(config, "method", "type", "httpMethod"));
+        const vs =
+            ["method", "type", "httpMethod"].map((k) => config.flatMap((v) => prop(v, k))).find((x) => x.length) ?? [];
+        const ms = texts(vs.filter((v) => v.k !== "nil"));
+        if (vs.some((v) => v.k === "nil")) ms.push(dflt);
         const known = ms.filter((m) => VERB.test(m));
         if (known.length) return [...new Set(known.map((m) => m.toUpperCase()))].slice(0, 4);
         return [ms.find(isUnknown) ?? dflt];
@@ -187,7 +205,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             const query = merged(parts.map((p) => p.query ?? {}));
             for (const method of new Set(req.opts.methods)) {
                 const call: ApiCall = {
-                    kind, id: n.id, file: n.file, line: n.line, offset: n.start, urls: kept, method: asText(method),
+                    kind, file: n.file, line: n.line, offset: n.start, urls: kept, method: asText(method),
                     headers: merged(parts.map((p) => p.headers)), body,
                     ...(body && bodies[0].bodyType && { bodyType: bodies[0].bodyType }),
                     ...(Object.keys(query).length && { query }),
@@ -216,12 +234,19 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                     } else urls.push(...r.urlTexts(v));
                 }
                 const bases = r.quiet(() => req.base?.() ?? []);
-                const all = urls.flatMap((u) => (bases.length ? bases : [""]).map((b) => withBase(b, u)));
+                // the app's default base only goes in front of what is a request without it
+                const all = urls.flatMap((u) =>
+                    (bases.length && (sure !== "likely" || endpointUrl(asText(u), sure)) ? bases : [""]).map((b) =>
+                        withBase(b, u)
+                    )
+                );
                 // options that aren't known at all may set the method
                 const config = opts.config.filter((v) => v.k === "unk").map(textOf);
                 return { value: { urls: all, req: { ...req, opts } }, texts: [...all, ...opts.methods, ...config] };
             },
-            (x, via) => add(x.urls, x.req, via)
+            (x, via) => add(x.urls, x.req, via),
+            5,
+            n
         );
         // A caller that isn't known leaves `/api[var u]` next to the `/api/users` of one that is: it says nothing more.
         const closed = mine.flatMap(({ call, raw }) => call.urls.filter((u) => !isOpen(raw.get(u)!)));
@@ -305,6 +330,8 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             fetchCalls.add(c);
     }
     for (const c of fetchCalls) fetchLike(c);
+    // `this.fetch(url)` (Sapper's preload), `client.fetch(url)`: a method that isn't resolved
+    for (const c of r.callsNamed("fetch")) if (!fetchCalls.has(c) && !c.callees.length) fetchLike(c, 1, "likely");
 
     // Nuxt's compiled `useFetch(url, opts)` / `useLazyFetch`: the compiler appends a `"$<hash>"` key argument, and the
     // composable itself is an anonymous import by then.
@@ -378,16 +405,20 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         const own = recv.flatMap((v) =>
             v.k === "client" ? texts(propOf(v.config, "baseURL", "baseUrl", "prefixUrl")) : []
         );
-        return own.length ? own : defaultBase;
+        const absolute = own.filter((b) => /^(?:https?:)?\/\//i.test(b)); // `env.API || "https://api"`
+        const set = absolute.length ? absolute : own.filter(Boolean);
+        return set.length ? set : own.length ? own : defaultBase;
     };
     /** A Map, cache, Headers, URLSearchParams...: something with `.has()`/`.set()`, or a host object that isn't a client. */
     const isCollection = (obj: FlowNode, recv: Val[]): boolean => {
         if (recv.some((v) => v.k === "inst" && v.glob && !/axios|http/i.test(v.glob))) return true;
-        const key = obj.type === "MemberExpression" ? keyName(obj) : undefined;
+        const root = (x: FlowNode): FlowNode => (x.type === "MemberExpression" ? root(kid(x, "object")!) : x);
+        const at = root(obj);
         const same = (x: FlowNode) =>
-            obj.type === "Identifier"
-                ? x.decl === obj.decl && x.name === obj.name
-                : key !== undefined && x.type === "MemberExpression" && keyName(x) === key && x.file === obj.file;
+            x.type === obj.type &&
+            x.file === obj.file &&
+            root(x).decl === at.decl &&
+            (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj));
         return ["has", "set", "clear", "keys", "entries", "getAll", "append"].some((k) =>
             r.callsNamed(k).some((d) => same(kid(kid(d, "callee"), "object")!))
         );
@@ -557,7 +588,12 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             return { url: ev(args[0]), base: () => baseOf(ev(f)), opts: { config, methods: methodsOf(config, "GET") } };
         });
     }
-    return calls;
+    if (r.partial())
+        printMsg(
+            MSG.Warn,
+            `[!] ${r.partial()} request(s) have more callers than were followed; their results may be incomplete`
+        );
+    return calls.sort((a, b) => (a.file === b.file ? a.offset - b.offset : a.file < b.file ? -1 : 1));
 };
 
 /** Something to load into a graph: a file, or a bundler module. */
@@ -568,15 +604,14 @@ export interface GraphUnit {
     code: () => string;
 }
 
-/** The objects two bodies stand for as one, or undefined when they set the same field to different known values. */
+/** The two bodies of one endpoint as one, or undefined for different GraphQL operations: known values win, then `a`'s. */
 const mergeBodies = (a: string, b: string): string | undefined => {
     if (a === b || !b) return a;
     if (!a) return b;
     const [x, y] = [parseObject(a), parseObject(b)];
-    if (!x || !y) return a.startsWith("[") && !x ? b : b.startsWith("[") && !y ? a : undefined;
+    if (!x || !y) return x || (!y && !a.startsWith("[")) ? a : b;
+    if (["query", "operationName", "mutation"].some((k) => x[k] && y[k] && x[k] !== y[k])) return undefined;
     const known = (v: unknown) => typeof v !== "string" || !v.startsWith("[");
-    for (const k of Object.keys(y))
-        if (k in x && known(x[k]) && known(y[k]) && JSON.stringify(x[k]) !== JSON.stringify(y[k])) return undefined;
     const merged = { ...y, ...x };
     for (const k of Object.keys(y)) if (k in x && !known(x[k])) merged[k] = y[k];
     return JSON.stringify(merged);
@@ -602,20 +637,26 @@ export const emitApiCalls = (
         if (call.body) printMsg(MSG.Run, `    Body: ${call.body}`);
 
         for (const url of new Set(call.urls)) {
-            const key = `${call.method} ${url}`;
+            // `/users/{a}` and `/users/{b}` are one path to OpenAPI
+            const { server, path } = splitServer(replacePlaceholders(url));
+            const [name, search = ""] = path.split("?", 2);
+            const key = `${call.method} ${name.replace(/\{[^{}]*\}/g, "{}")}`;
             if (!items.has(key)) items.set(key, []);
             const same = items.get(key)!.find((i) => mergeBodies(i.body, call.body) !== undefined);
             if (same) {
                 same.body = mergeBodies(same.body, call.body)!;
                 same.bodyType ??= call.bodyType;
                 same.headers = { ...call.headers, ...same.headers };
-                if (call.query) same.query = { ...call.query, ...same.query };
+                const query = { ...call.query, ...Object.fromEntries(new URLSearchParams(search)) };
+                if (Object.keys(query).length) same.query = { ...query, ...same.query };
+                if (!same.servers!.includes(server)) same.servers!.push(server);
                 continue;
             }
             items.get(key)!.push({
                 url,
                 method: call.method,
                 path: url,
+                servers: [server],
                 headers: call.headers,
                 body: call.body,
                 ...(call.bodyType && { bodyType: call.bodyType }),

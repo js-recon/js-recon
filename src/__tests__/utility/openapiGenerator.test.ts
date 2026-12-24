@@ -142,6 +142,18 @@ describe("generateOpenapiV3Spec", () => {
         expect(spec.paths["/api/{userId}/profile"]).toBeDefined();
     });
 
+    it("puts the methods of one path template on one path, whatever their parameters are called", () => {
+        const items = [
+            makeItem({ path: "/api/users/[var a]", method: "GET" }),
+            makeItem({ path: "/api/users/[var b]", method: "DELETE" }),
+        ];
+        const spec = generateOpenapiV3Spec(items, {});
+        expect(Object.keys(spec.paths)).toEqual(["/api/users/{a}"]);
+        expect(spec.paths["/api/users/{a}"]["delete"].parameters).toEqual([
+            expect.objectContaining({ name: "a", in: "path" }),
+        ]);
+    });
+
     it("falls back to GET for unknown method string", () => {
         const items = [makeItem({ path: "/api/weird", method: "PROPFIND" })];
         const spec = generateOpenapiV3Spec(items, {});
