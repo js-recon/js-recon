@@ -466,6 +466,61 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(want);
     });
 
+    it("follows a generated client, whose hook lists are rebuilt from themselves", () => {
+        const t = Date.now();
+        const got = callsOf(`
+            class Hooks { _fns; constructor() { this._fns = []; } use(f) { this._fns = [...this._fns, f]; }
+                eject(f) { const i = this._fns.indexOf(f); this._fns = [...this._fns.slice(0, i), ...this._fns.slice(i + 1)]; }
+                swap(a, b) { this._fns = [...this._fns.filter((f) => f !== a), b, ...this._fns.filter((f) => f === b)]; } }
+            const conf = { BASE: "/api", hooks: new Hooks() };
+            const bodyOf = (o) => { if (o.body !== undefined) return o.media ? JSON.stringify(o.body) : o.body; };
+            const send = async (c, o, url, body) => { let q = { body, method: o.method }; for (const f of c.hooks._fns) q = await f(q); return fetch(url, q); };
+            const request = (c, o) => send(c, o, c.BASE + o.url, bodyOf(o));
+            conf.hooks.use((q) => { q.n = 1; return q; });
+            request(conf, { method: "GET", url: "/items" });
+            request(conf, { method: "POST", url: "/items", body: { name: "a" }, media: "application/json" });`);
+        expect(got.map((c) => `${c.method} ${c.urls} ${c.body}`).sort()).toEqual([
+            "GET /api/items ",
+            'POST /api/items {"name":"a"}',
+        ]);
+        expect(Date.now() - t).toBeLessThan(8000);
+    });
+
+    it("follows a function returned by the function that wraps it", () => {
+        expect(
+            reqs(`
+            var api = (function () {
+                var t = wrap(function* t(e) { var m = e.method, n = void 0 === m ? "GET" : m, u = e.url, f = void 0 === u ? null : u; return yield fetch("/api/" + f, { method: n }); });
+                return function (e) { return t.apply(this, arguments); };
+            })();
+            api({ url: "shots/" + id }); api({ url: "sites", method: "PUT" });
+            const make = (base) => (path) => fetch(base + path); const a = make("/a"), b = make("/b"); a("/one"); b("/two");`)
+        ).toEqual(["GET /a/one", "GET /api/shots/[var id]", "GET /b/two", "PUT /api/sites"]);
+    });
+
+    it("reads numbers passed for a path parameter as examples of it", () => {
+        expect(
+            reqs(
+                "const list = async (page = 1, size = 50) => fetch(`/list/${page}/${size}`); list(); const V = 2; fetch(`/v${V}/x`);"
+            )
+        ).toEqual(["GET /list/[var page]/[var size]", "GET /v2/x"]);
+    });
+
+    it("tells superagent requests from lookups, and responses from requests", () => {
+        expect(
+            reqs(`
+            function up(s, done) {
+                var url = conf(s) ? conf(s).base + "/api/upload" : "https://w.example.org/api/upload", p = agent().post(url).query(s.key);
+                s.id && p.set("x-id", s.id);
+                p.send(s).end(function (e, r) { done(e, r, url); });
+            }
+            up(x, cb); lookup().get("/nope").query("x");
+            const res = { url: "/response", ok: r.ok, status: r.status, body: b }; done(res);`).filter(
+                (x) => !x.startsWith("POST [call")
+            )
+        ).toEqual(["POST https://w.example.org/api/upload"]);
+    });
+
     it("copes with a condition on a value that depends on the condition", () => {
         const got = reqs(
             `function f(a) { var b = c ? a : "/x", c = b ? a : "/y"; if (c) fetch("/api" + b); } f("/z");`

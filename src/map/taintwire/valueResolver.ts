@@ -69,6 +69,7 @@ export type Val =
     | { k: "client"; config: Val[] };
 
 const NIL: Val = { k: "nil" };
+const NOTHING: Val = { k: "nil" }; // from a function whose returns are all ruled out by what it was given
 const str = (s: string): Val => ({ k: "str", s });
 
 // Values kept per expression and context. A wrapper's callers are separate contexts, not variants of one.
@@ -196,6 +197,15 @@ type Part = { vs: string[]; n?: FlowNode };
 const joined = (parts: Part[], after: () => string[] = () => []): Val[] =>
     cross(
         parts.map(({ vs, n }, i) => {
+            // `/list/${page}/${size}` in `(page = 1, size = 50) => ...`: examples of a path parameter
+            const p = n?.type === "Identifier" ? n.decl : undefined;
+            if (
+                p?.parent?.type === "AssignmentPattern" &&
+                p.parent.key === "params" &&
+                vs.every((x) => /^\d+$/.test(x)) &&
+                parts[i - 1]?.vs.every((x) => x.endsWith("/"))
+            )
+                return [hole(`var ${labelOf(n!)}`)];
             if (!n || !vs.includes("")) return vs;
             const next = parts[i + 1]?.vs ?? after();
             // `${name}.json`
@@ -523,7 +533,10 @@ export const makeResolver = (g: FlowGraph) => {
         }
         try {
             const inner = env(f.node, arg, up, self);
-            return uniqBy(returnsOf(f.node).flatMap((r) => ev(r, inner)));
+            const rs = returnsOf(f.node);
+            // `if (o.body !== undefined) return JSON.stringify(o.body)`: nothing without a body
+            const ran = rs.filter((r) => runs(r, inner) !== false);
+            return rs.length && !ran.length ? [NOTHING] : uniqBy(ran.flatMap((r) => ev(r, inner)));
         } finally {
             applying.set(f.node, running);
         }
@@ -686,7 +699,7 @@ export const makeResolver = (g: FlowGraph) => {
         if (!vs) return undefined;
         const same = agree(
             vs.map((v) =>
-                v.k === "unk" || (v.k === "str" && v.s.includes(OPEN))
+                v.k === "unk" || (v.k === "str" && v.s.includes(OPEN) && !(to.k === "nil" && v.s.replace(HOLES, ""))) // `/${id}` is a string
                     ? undefined
                     : v.k === to.k && (v.k === "nil" || textOf(v) === textOf(to))
             )
@@ -1016,34 +1029,37 @@ export const makeResolver = (g: FlowGraph) => {
         }
         return undefined;
     };
+    /** `list = [...list, x]`, `state = {...state, k: v}`: a literal spread into itself is looked into once. */
+    const again = (v: { node: FlowNode; env?: Env }, seen: Set<string>): boolean => {
+        const id = `${v.node.id}|${v.env?.id ?? 0}`;
+        return seen.size === seen.add(id).size;
+    };
     /** The elements of an array value. */
-    const elements = (v: Val, depth = 0): Val[] => {
-        if (depth > 8) return [];
+    const elements = (v: Val, seen: Set<string> = new Set()): Val[] => {
+        if (v.k === "arr" && again(v, seen)) return [];
         if (v.k === "arr")
             return uniqBy(
                 kids(v.node, "elements").flatMap((x) =>
                     x.type === "SpreadElement"
-                        ? ev(kid(x, "argument"), v.env).flatMap((y) => elements(y, depth + 1))
+                        ? ev(kid(x, "argument"), v.env).flatMap((y) => elements(y, seen))
                         : ev(x, v.env)
                 )
             );
         return v.k === "list" ? uniqBy(v.items.flat()) : [];
     };
     /** The own keys of an object value, in order; undefined when they aren't all known. */
-    const entries = (v: Val, depth = 0): [string, Val[]][] => {
-        if (depth > 8) return []; // `s = {...s, k: v}`
+    const entries = (v: Val, seen: Set<string> = new Set()): [string, Val[]][] => {
+        if (v.k === "obj" && again(v, seen)) return [];
         if (v.k === "obj")
             return kids(v.node, "properties").flatMap((p): [string, Val[]][] => {
-                if (p.type === "SpreadElement")
-                    return ev(kid(p, "argument"), v.env).flatMap((x) => entries(x, depth + 1));
+                if (p.type === "SpreadElement") return ev(kid(p, "argument"), v.env).flatMap((x) => entries(x, seen));
                 const key = keyName(p);
                 return key === undefined ? [] : [[key, member(p, key, v.env) ?? []]];
             });
         if (v.k === "rec") return [...v.props];
         if (v.k === "merge") {
             const m = new Map<string, Val[]>();
-            for (const l of v.layers)
-                for (const x of l.slice(0, 1)) for (const [k, y] of entries(x, depth + 1)) m.set(k, y);
+            for (const l of v.layers) for (const x of l.slice(0, 1)) for (const [k, y] of entries(x, seen)) m.set(k, y);
             return [...m];
         }
         return [];
@@ -1657,7 +1673,7 @@ export const makeResolver = (g: FlowGraph) => {
         }
         const sure = out.filter((v) => v.k !== "nil");
         if (sure.length) return sure;
-        return [unknown(n, e)];
+        return out.length && out.every((v) => v === NOTHING) ? [NIL] : [unknown(n, e)];
     };
 
     // ---- expressions -----------------------------------------------------------------------------------------------
@@ -1905,6 +1921,10 @@ export const makeResolver = (g: FlowGraph) => {
             for (const x of reached(n)) {
                 const p = x.parent;
                 if (!p) continue;
+                // returned: `const f = (() => { const g = wrap(...); return (...a) => g.apply(this, a); })()`
+                const maker =
+                    x.type === "ReturnStatement" ? enclosingFn(x) : isFn(p) && x.key === "body" ? p : undefined;
+                if (maker && hops < 4) for (const c of callersOf(maker)) visit(c.call, hops + 1);
                 if (x.key === "callee" && p.type === "CallExpression") site(p, callArgs(p));
                 else if (
                     x.key === "object" &&

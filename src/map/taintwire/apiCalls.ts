@@ -437,9 +437,18 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         );
     };
     /** How the result is used: a request's is awaited or chained, a lookup's is read, compared or tested right away. */
-    const usage = (c: FlowNode): "async" | "sync" | "open" => {
+    const usage = (c: FlowNode, hops = 0): "async" | "sync" | "open" => {
         const p = c.parent;
         if (!p) return "open";
+        // superagent: `req = agent.post(url).query(q); req.set(k, v); req.send(body).end((err, res) => ...)`
+        const next = p.type === "MemberExpression" && c.key === "object" && p.key === "callee" ? p.parent! : undefined;
+        if (next && keyName(p) === "end" && kids(next, "arguments").some(isFn)) return "async";
+        if (
+            next &&
+            hops < 8 &&
+            /^(?:query|set|send|type|accept|auth|attach|field|timeout|retry|withCredentials)$/.test(keyName(p) ?? "")
+        )
+            return [...r.reached(next)].some((x) => usage(x, hops + 1) === "async") ? "async" : "sync";
         if (p.type === "AwaitExpression" || p.type === "YieldExpression") return "async";
         if (p.type === "MemberExpression" && c.key === "object")
             return /^(?:then|catch|finally|pipe|subscribe|toPromise|unwrap|json|text|blob|done|fail|always|success|error)$/.test(
@@ -518,7 +527,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     const isConfig = (o: FlowNode): boolean => {
         const ps = kids(o, "properties");
         const at = (k: string) => ps.find((p) => p.type === "ObjectProperty" && keyName(p) === k);
-        if (!at("url")) return false;
+        if (!at("url") || ["ok", "status", "statusText"].some(at)) return false; // a response
         if (["headers", "data", "body"].some(at)) return true;
         return ["method", "type"].some(
             (k) => at(k) && texts(ev(kid(at(k), "value"))).some((t) => VERB.test(t) || t.startsWith("\uE000"))
