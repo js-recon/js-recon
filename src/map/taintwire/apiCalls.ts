@@ -501,7 +501,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                 ? "async"
                 : "sync";
         if (
-            p.type === "UnaryExpression" ||
+            (p.type === "UnaryExpression" && p.operator !== "void") || // `void client.post(u)` drops the promise
             p.type === "BinaryExpression" ||
             p.type === "TemplateLiteral" ||
             p.type === "SpreadElement" ||
@@ -515,6 +515,20 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     };
     const isClientVal = (v: Val) =>
         v.k === "client" || (v.k === "unk" && /^(?:axios|jQuery|\$|ky|superagent)$/.test(v.glob ?? ""));
+    // `t.get("/users")` and `t.post("/users", b)` on one variable: `t` is an HTTP client, for `t.get("status/all")` too
+    const verbsOn = new Map<FlowNode, Set<string>>();
+    for (const verb of VERBS)
+        for (const c of r.callsNamed(verb)) {
+            const on = kid(kid(c, "callee"), "object")?.decl;
+            const u = kids(c, "arguments")[0];
+            if (!on || !u || !/^(?:StringLiteral|TemplateLiteral)$/.test(u.type) || !/^["'`]\/\w/.test(g.code(u)))
+                continue;
+            if (usage(c) !== "sync") verbsOn.set(on, (verbsOn.get(on) ?? new Set()).add(verb));
+        }
+    const isClientVar = (obj: FlowNode): boolean => {
+        const verbs = obj.type === "Identifier" && obj.decl ? verbsOn.get(obj.decl) : undefined;
+        return !!verbs && verbs.size > 1 && ["post", "put", "patch"].some((v) => verbs.has(v));
+    };
     for (const verb of [...VERBS, ...VERBS.map((v) => v.toUpperCase())])
         for (const c of r.callsNamed(verb)) {
             const args = kids(c, "arguments");
@@ -524,7 +538,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             // cheap: nothing URL-like can come from these
             if (/^(?:NumericLiteral|BooleanLiteral|ThisExpression|NullLiteral)$/.test(args[0].type)) continue;
             const recv = ev(obj);
-            const client = recv.some(isClientVal);
+            const client = recv.some(isClientVal) || (isClientVar(obj) && !isCollection(obj, recv));
             // `this` is only a client inside a class
             if (obj.type === "ThisExpression" && !recv.some((v) => v.k === "inst" && v.cls)) continue;
             // the app's own method, with no request found inside it

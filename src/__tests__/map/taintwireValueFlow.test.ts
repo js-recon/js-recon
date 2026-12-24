@@ -716,6 +716,16 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /users/2"]);
     });
 
+    it("takes a variable that gets and posts rooted paths for an HTTP client, and a discarded call for a request", () => {
+        expect(
+            reqs(`
+            function api(t) { return { async a() { return t.get("/dirs/"); }, async b(r) { return t.post("/dirs/", { r }); }, async c(id) { return t.get(\`sync/\${id}/diff/\`); } }; }
+            function cache(m) { return { a() { return m.get("/k"); }, b(v) { return m.put("/k", v); }, c() { return m.has("/k"); }, d() { return m.get("a/b"); } }; }
+            w.x = api(w.axios); w.y = cache(w.lru);
+            btn.onclick = () => void w.z.post("https://h.example/ping"); void w.m.get("k/v");`)
+        ).toEqual(["GET /dirs/", "GET sync/[var id]/diff/", "POST /dirs/", "POST https://h.example/ping"]);
+    });
+
     it("follows a client stored as the global $fetch, with its base", () => {
         expect(
             reqs(`
