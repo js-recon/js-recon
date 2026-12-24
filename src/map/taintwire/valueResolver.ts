@@ -595,6 +595,8 @@ export const makeResolver = (g: FlowGraph) => {
         const from = (fn: FlowNode, i: number): Val[] | undefined => {
             const frame = frameOf(fn, e);
             if (!frame) {
+                const each = callbackArg(fn, i, e);
+                if (each.length) return each;
                 open.add(fn);
                 need.add(fn);
                 return undefined;
@@ -622,6 +624,15 @@ export const makeResolver = (g: FlowGraph) => {
             const t = holds(kid(n, "test"), e);
             return t === undefined ? undefined : passed(kid(n, t ? "consequent" : "alternate"), e, depth + 1);
         }
+        if (n.type === "LogicalExpression" && n.operator !== "??") {
+            const l = passed(kid(n, "left"), e, depth + 1);
+            const t = l && agree(l.map(truthy));
+            return t === undefined
+                ? undefined
+                : t === (n.operator === "||")
+                  ? l
+                  : passed(kid(n, "right"), e, depth + 1);
+        }
         const fixed = constant(n);
         if (fixed) return [fixed];
         if (n.type !== "Identifier" || !n.decl) return undefined;
@@ -631,7 +642,7 @@ export const makeResolver = (g: FlowGraph) => {
         if (slot && fn && isFn(fn) && slot.root.key === "params") {
             const whole = slot.root.type === "AssignmentPattern" ? kid(slot.root, "right") : undefined;
             // reassigned or rest: more than what was passed
-            if (slot.rest || n.decl.from.some((x) => x !== dflt && x !== whole)) return undefined;
+            if (slot.rest || varWrites.has(n.decl)) return undefined;
             const vs = orDefault(from(fn, slot.root.idx), whole);
             return slot.steps.length ? orDefault(walk(vs, slot.steps), dflt) : vs;
         }
@@ -1093,12 +1104,23 @@ export const makeResolver = (g: FlowGraph) => {
         const id = `${v.node.id}|${v.env?.id ?? 0}`;
         return seen.size === seen.add(id).size;
     };
+    /** What is pushed onto the array `v` made: `const l = []; l.push(a); if (b) l.push(c);`. */
+    const pushed = (v: { node: FlowNode; env?: Env }): FlowNode[] =>
+        [...reached(v.node)]
+            .flatMap((x) => {
+                const m = x.key === "object" && x.parent?.type === "MemberExpression" ? x.parent : undefined;
+                const c = m?.key === "callee" && /^(?:push|unshift)$/.test(keyName(m) ?? "") ? m.parent : undefined;
+                return c && c.file === v.node.file ? [c] : [];
+            })
+            .slice(0, MAX_VALUES)
+            .filter((c) => runs(c, v.env) !== false)
+            .flatMap((c) => kids(c, "arguments"));
     /** The elements of an array value. */
     const elements = (v: Val, seen: Set<string> = new Set()): Val[] => {
         if (v.k === "arr" && again(v, seen)) return [];
         if (v.k === "arr")
             return uniqBy(
-                kids(v.node, "elements").flatMap((x) =>
+                [...kids(v.node, "elements"), ...pushed(v)].flatMap((x) =>
                     x.type === "SpreadElement"
                         ? ev(kid(x, "argument"), v.env).flatMap((y) => elements(y, seen))
                         : ev(x, v.env)
@@ -1559,7 +1581,7 @@ export const makeResolver = (g: FlowGraph) => {
                         args[0]?.type === "RegExpLiteral" ? regex(args[0]) : args[0] ? literalString(a(0)) : undefined;
                     // format("/push/%s", name)
                     if (from instanceof RegExp && isFn(args[1]))
-                        return [str(s.replace(from, (m) => (/^(?:%[a-z]|\{\d*\})$/.test(m) ? hole("arg") : m)))];
+                        return [str(s.replace(from, (m) => (/^(?:%[a-z]|\{\d*\})$/.test(m) ? hole("var arg") : m)))];
                     if (from === undefined || !to.length || from === "") return [recv];
                     return to.map((t) =>
                         str(
@@ -1815,6 +1837,9 @@ export const makeResolver = (g: FlowGraph) => {
                 ];
             }
             case "LogicalExpression": {
+                // `opts.name || "x"` of options that are known not to have a name
+                const absent = n.operator === "&&" ? undefined : passed(kid(n, "left"), e);
+                if (absent?.length && absent.every((v) => v.k === "nil")) return ev(kid(n, "right"), e);
                 const l = ev(kid(n, "left"), e);
                 if (n.operator === "&&") return holds(kid(n, "left"), e) === false ? [NIL] : ev(kid(n, "right"), e);
                 const maybe = (v: Val) =>
@@ -1822,6 +1847,7 @@ export const makeResolver = (g: FlowGraph) => {
                 const kept = l.filter(maybe);
                 // a left side that is certainly there hides the default
                 return kept.length &&
+                    !absent?.some((v) => v.k === "nil") &&
                     kept.length === l.length &&
                     kept.every((v) => v.k !== "unk" && !(v.k === "str" && v.s.startsWith(OPEN)))
                     ? kept
@@ -2191,7 +2217,7 @@ export const makeResolver = (g: FlowGraph) => {
         const start = total;
         let tried = 0;
         const idle: { value: T; ctx: Ctx }[] = []; // contexts in which `if (id) return fetch(...)` isn't reached
-        let taken = false;
+        const reachedBy = new Set<FlowNode | undefined>(); // calls (and the site) that ran in some context
         const enough = () => tried >= MAX_CONTEXTS || total - start >= STEPS_PER_REQUEST;
         while (todo.length && total - start < 2 * STEPS_PER_REQUEST) {
             const ctx = todo.shift()!;
@@ -2231,7 +2257,7 @@ export const makeResolver = (g: FlowGraph) => {
                     idle.push({ value: r.value, ctx });
                 else {
                     take(r.value, ctx.via);
-                    taken = true;
+                    for (const c of [site, ...ctx.via]) reachedBy.add(c);
                 }
                 continue;
             }
@@ -2244,13 +2270,13 @@ export const makeResolver = (g: FlowGraph) => {
                     todo.push({ binds: b, via: [...ctx.via, s.call], given });
                 }
         }
-        // reached by none of the callers found: still a request the app has
-        if (!taken)
-            for (const { value, ctx } of idle) {
-                binds = ctx.binds;
-                ctxMemo = new Map();
+        // a call that none of the callers found gets to is still a request the app has
+        for (const { value, ctx } of idle) {
+            binds = ctx.binds;
+            ctxMemo = new Map();
+            if ([site, ...ctx.via].some((c) => !reachedBy.has(c) && quiet(() => c && runs(c) === false)))
                 take(value, ctx.via);
-            }
+        }
         if (enough()) partial++;
         binds = new Map();
         ctxMemo = new Map();

@@ -565,6 +565,28 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual([]);
     });
 
+    it("follows arrays filled with push, and defaults of options that aren't given", () => {
+        expect(
+            reqs(`
+            function file(t, e) { var n = (e && e.addOn) || "", o = (e && e.base) || t.license + n; return "/css/" + o + "." + ((e && e.suffix) || t.method); }
+            function load(t) {
+                var l = []; l.push({ id: "main", url: file(t) });
+                t.shim && t.shim.enabled && l.push({ id: "shim", addOn: "-shims" }); t.face && t.face.enabled && l.push({ id: "face", addOn: "-face" });
+                l.map(function (o) { return fetch(o.url || file(t, { addOn: o.addOn })); });
+            }
+            load({ license: "free", method: "css", shim: { enabled: true }, face: { enabled: false } });`)
+        ).toEqual(["GET /css/free-shims.css", "GET /css/free.css"]);
+    });
+
+    it("keeps a request that the only known caller skips", () => {
+        expect(
+            reqs(`
+            async function load(u) { return (await fetch(u)).json(); }
+            async function init({ set = "native", locale: d = "en" }) { load(\`/sets/\${set}.json\`); "en" == d ? use(B) : await load(\`/i18n/\${d}.json\`); }
+            init({});`)
+        ).toEqual(["GET /i18n/en.json", "GET /sets/native.json"]);
+    });
+
     it("copes with a property written under a condition on that property", () => {
         expect(
             reqs(`
@@ -597,7 +619,7 @@ describe("taintwire request hosts and ids", () => {
             const fmt = (e, ...t) => { let r = 0; return e.replace(/%s/g, () => encodeURIComponent(t[r++])); };
             fetch(fmt("/1/push/%s", s));
             function own(e) { return fetch("/by-owner/".concat(null == e ? void 0 : e.id)); } own(null);`)
-        ).toEqual(["GET /1/push/[arg]", "GET /by-owner/[var e.id]"]);
+        ).toEqual(["GET /1/push/[var arg]", "GET /by-owner/[var e.id]"]);
     });
 
     it("doesn't take a cache or JSON.stringify({url}) for a client", () => {
