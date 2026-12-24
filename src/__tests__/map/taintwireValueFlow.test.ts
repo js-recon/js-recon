@@ -599,6 +599,24 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /b", "GET /d", "POST /c", "PUT /a"]);
     });
 
+    it("finds how the object behind a request object was constructed", () => {
+        expect(
+            reqs(`
+            class Base { on() {} }
+            class Req extends Base { constructor(uri, o) { super(); this.method = o.method || "GET"; this.uri = uri; this.create(); } create() { const x = new XMLHttpRequest(); x.open(this.method, this.uri, true); x.send(); } }
+            class Transport extends Base { constructor(o) { super(); this.opts = o; } uri() { return "https://" + this.opts.host + this.opts.path; } }
+            class Polling extends Transport { request(e = {}) { return Object.assign(e, this.opts), new Req(this.uri(), e); } poll() { this.request().on("data", f); } write(d) { this.request({ method: "POST", data: d }).on("ok", g); } }
+            const kinds = { polling: Polling };
+            class Engine extends Base {
+                constructor(host, t = {}) { super(); this.host = host; this.opts = Object.assign({ path: "/engine" }, t); this.open(); }
+                make(kind) { return new kinds[kind](Object.assign({}, this.opts, { host: this.host })); }
+                open() { this.make("polling").poll(); } probe(kind) { const t = this.make(kind); t.write("probe"); }
+            }
+            class Manager extends Base { constructor(u, t) { super(); (t = t || {}).path = t.path || "/socket"; this.opts = t; this.uri = u; this.open(); } open() { this.engine = new Engine(this.uri, this.opts); } }
+            new Manager("h.example", {});`)
+        ).toEqual(["GET https://h.example/socket", "POST https://h.example/socket"]);
+    });
+
     it("follows a client stored as the global $fetch, with its base", () => {
         expect(
             reqs(`

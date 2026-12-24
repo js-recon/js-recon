@@ -79,6 +79,7 @@ const STEPS_PER_VALUE = 10_000;
 // Work per request: past the first limit contexts aren't split further, past the second the rest are left out.
 const STEPS_PER_REQUEST = 600_000;
 const MAX_CONTEXTS = 3000;
+const MAX_CALLERS = 8; // calls a context follows back from the request
 
 // Array methods whose callback gets the receiver's elements.
 const ELEMENT_CB = /^(?:forEach|map|filter|flatMap|find|findIndex|findLast|findLastIndex|some|every)$/;
@@ -669,8 +670,15 @@ export const makeResolver = (g: FlowGraph) => {
         if (slot && fn && isFn(fn) && slot.root.key === "params") {
             const whole = slot.root.type === "AssignmentPattern" ? kid(slot.root, "right") : undefined;
             // reassigned or rest: more than what was passed
-            if (slot.rest || varWrites.has(n.decl)) return undefined;
-            const vs = orDefault(from(fn, slot.root.idx), whole);
+            const own = varWrites.has(n.decl) ? ownDefault(n.decl) : undefined;
+            if (slot.rest || (varWrites.has(n.decl) && (!own || slot.steps.length))) return undefined;
+            let vs = orDefault(from(fn, slot.root.idx), whole);
+            if (own && !within(n, own.parent!)) {
+                if (!vs || vs.some((v) => truthy(v) === undefined)) return undefined;
+                const kept = vs.filter(truthy);
+                const other = kept.length < vs.length ? passed(own, e, depth + 1) : [];
+                vs = other && [...kept, ...other];
+            }
             const got = slot.steps.length ? orDefault(walk(vs, slot.steps), dflt) : vs;
             return got && slot.omit ? without(got, slot.omit) : got;
         }
@@ -682,6 +690,13 @@ export const makeResolver = (g: FlowGraph) => {
             return got && slot.omit ? without(got, slot.omit) : got;
         }
         return n.decl.from.length === 1 ? passed(n.decl.from[0], e, depth + 1) : undefined;
+    };
+    /** `x` of `opts = opts || x`, when that is the only assignment to the parameter `d`. */
+    const ownDefault = (d: FlowNode): FlowNode | undefined => {
+        const [w, more] = varWrites.get(d) ?? [];
+        const r = w && kid(w, "right");
+        return !more && w?.operator === "=" && r?.type === "LogicalExpression" && r.operator === "||" &&
+            kid(r, "left")?.decl === d ? kid(r, "right") : undefined; // prettier-ignore
     };
     /** `v.key`, [NIL] when `v` surely has no such property, undefined when that isn't known. */
     const propOrNil = (v: Val, key: string): Val[] | undefined => {
@@ -862,6 +877,9 @@ export const makeResolver = (g: FlowGraph) => {
     };
 
     // ---- properties ------------------------------------------------------------------------------------------------
+    /** The constructors that `new X(...)` runs. */
+    const madeWith = (n: FlowNode): FlowNode[] =>
+        ev(kid(n, "callee")).flatMap((v) => (v.k === "cls" || v.k === "fn" ? (ctorOf(v.node) ?? []) : []));
     const aliasMemo = new Map<FlowNode, Set<FlowNode>>();
     /** Expressions that may be the object, function or class created at `made`: where it flows, calls included. */
     const aliases = (made: FlowNode): Set<FlowNode> => {
@@ -872,8 +890,8 @@ export const makeResolver = (g: FlowGraph) => {
         for (const x of seen) {
             if (seen.size > 2000) break;
             for (const y of reached(x)) seen.add(y);
-            if (x.key === "arguments" && x.parent?.type === "CallExpression")
-                for (const f of x.parent.callees) {
+            if (x.key === "arguments" && /^(?:Call|New)Expression$/.test(x.parent?.type ?? ""))
+                for (const f of x.parent!.type === "CallExpression" ? x.parent!.callees : madeWith(x.parent!)) {
                     const p = kids(f, "params")[x.idx];
                     if (p?.type === "Identifier") seen.add(p);
                 }
@@ -2264,7 +2282,8 @@ export const makeResolver = (g: FlowGraph) => {
      * Whether the constructor call `c` can have made the object that the methods calling each other in `via` run on:
      * `super()` in one subclass doesn't make an instance of its sibling.
      */
-    const sameLine = (c: FlowNode, via: FlowNode[]): boolean => {
+    const sameLine = (c: FlowNode, via: FlowNode[], ctor: FlowNode): boolean => {
+        const of = classAround(ctor);
         const made =
             c.type === "NewExpression"
                 ? ev(kid(c, "callee")).flatMap((v) => (v.k === "cls" ? [v.node] : []))
@@ -2273,7 +2292,9 @@ export const makeResolver = (g: FlowGraph) => {
         return via.every((v) => {
             const on = kid(kid(v, "callee"), "object")?.type;
             const cls = on === "ThisExpression" || on === "Super" ? classAround(v) : undefined;
-            return !cls || descends(made[0], cls) || descends(cls, made[0]);
+            // `this` in a class unrelated to the constructor's is another object
+            if (!cls || !of || !(descends(of, cls) || descends(cls, of))) return true;
+            return descends(made[0], cls) || descends(cls, made[0]);
         });
     };
 
@@ -2297,7 +2318,7 @@ export const makeResolver = (g: FlowGraph) => {
     const perContext = <T>(
         use: () => { value: T; texts: string[] } | undefined,
         take: (r: T, via: FlowNode[]) => void,
-        depth = 5,
+        depth = MAX_CALLERS,
         site?: FlowNode
     ): void => {
         type Given = NonNullable<CallSite["given"]>;
@@ -2335,7 +2356,7 @@ export const makeResolver = (g: FlowGraph) => {
                     const sites = callersOf(fn).filter(
                         (s) =>
                             !ctx.via.includes(s.call) &&
-                            (!isCtor(fn) || sameLine(s.call, ctx.via)) &&
+                            (!isCtor(fn) || sameLine(s.call, ctx.via, fn)) &&
                             (ctx.given ?? []).every((x) => x.fn !== fn || passes(s, x))
                     );
                     if (sites.length) {

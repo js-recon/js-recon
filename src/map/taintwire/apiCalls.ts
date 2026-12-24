@@ -254,7 +254,7 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                 return { value: { urls: all, req: { ...req, opts } }, texts: [...all, ...opts.methods, ...config] };
             },
             (x, via) => add(x.urls, x.req, via),
-            5,
+            undefined,
             n
         );
         // A caller that isn't known leaves `/api[var u]` next to the `/api/users` of one that is: it says nothing more.
