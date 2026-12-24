@@ -313,7 +313,12 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
             operationObject.parameters = parameters;
         }
 
-        if (item.body) {
+        // Browsers don't send a body with GET and HEAD: fetch() throws, XHR drops it
+        const bodyless = methodIsValid && /^(?:get|head)$/.test(method);
+        if (item.body && bodyless && (item.body.startsWith('{"') || !isPlaceholder(item.body))) {
+            const note = `The code passes a body to this ${method.toUpperCase()} request, which browsers don't send: ${item.body}`;
+            operationObject.description = [operationObject.description, note].filter(Boolean).join("\n");
+        } else if (item.body && !bodyless) {
             let requestBody: RequestBody;
             const declared = Object.entries(item.headers || {}).find(([name]) => name.toLowerCase() === "content-type");
             const mediaType =

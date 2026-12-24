@@ -160,6 +160,17 @@ describe("generateOpenapiV3Spec", () => {
         expect(spec.paths["/api/weird"]["get"]).toBeDefined();
     });
 
+    it("gives GET and HEAD no request body, but keeps one when the method is unknown", () => {
+        const op = (method: string, body: string) => {
+            const { requestBody, description } = generateOpenapiV3Spec([makeItem({ path: "/a", method, body })], {})
+                .paths["/a"][method === "HEAD" ? "head" : "get"]; // prettier-ignore
+            return [!!requestBody, /passes a body/.test(description ?? "")];
+        };
+        expect(op("GET", '{"q":"x"}')).toEqual([false, true]);
+        expect(op("HEAD", "[var e]")).toEqual([false, false]);
+        expect(op("[var m]", '{"q":"x"}')).toEqual([true, false]);
+    });
+
     it("includes tags when collectionFolder is set on item", () => {
         const items = [
             { ...makeItem({ path: "/graphql", method: "POST" }), collectionFolder: "GraphQL" } as OpenapiOutputItem,
