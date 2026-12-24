@@ -619,10 +619,7 @@ export const makeResolver = (g: FlowGraph) => {
         // `const o = {...opts}; if (o.json) ...`: only what `o` starts with
         if (n.type === "ObjectExpression") return [{ k: "obj", node: n, env: e }];
         if (n.type === "ConditionalExpression") {
-            if (choosing > 3) return undefined; // the test can depend on the value itself
-            choosing++;
             const t = holds(kid(n, "test"), e);
-            choosing--;
             return t === undefined ? undefined : passed(kid(n, t ? "consequent" : "alternate"), e, depth + 1);
         }
         const fixed = constant(n);
@@ -661,10 +658,20 @@ export const makeResolver = (g: FlowGraph) => {
     const agree = (bs: (boolean | undefined)[]): boolean | undefined =>
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
     let asks = 0; // predicates being followed
-    let choosing = 0; // conditional values being decided
+    const deciding = new Map<FlowNode, number>(); // tests being decided
     /** Whether a test holds, when what the caller passed decides it: `body ? "POST" : "GET"`, `if (opts.body) ...`. */
     const holds = (t: FlowNode | undefined, e?: Env): boolean | undefined => {
-        if (!t) return undefined;
+        // a test can depend on itself: `if (this.x) this.x = f(this.x)`
+        const busy = (t && deciding.get(t)) ?? 0;
+        if (!t || busy > 1) return undefined;
+        deciding.set(t, busy + 1);
+        try {
+            return decide(t, e);
+        } finally {
+            deciding.set(t, busy);
+        }
+    };
+    const decide = (t: FlowNode, e?: Env): boolean | undefined => {
         const [l, r] = [kid(t, "left"), kid(t, "right")];
         if (t.type === "UnaryExpression" && t.operator === "!") {
             const x = holds(kid(t, "argument"), e);

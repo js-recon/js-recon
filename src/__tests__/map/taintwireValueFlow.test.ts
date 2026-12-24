@@ -521,6 +521,15 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["POST https://w.example.org/api/upload"]);
     });
 
+    it("copes with a property written under a condition on that property", () => {
+        expect(
+            reqs(`
+            class Io { constructor() { this.at = null; } }
+            function send(q, b) { if (q.at) throw Error("active"); q.at = "/api"; return fetch(q.at + b); }
+            send(new Io(), "/list");`)
+        ).toEqual(["GET /api/list"]);
+    });
+
     it("leaves out the callers that never reach a request, unless none does", () => {
         expect(
             reqs(`
