@@ -706,14 +706,24 @@ describe("taintwire request hosts and ids", () => {
         ]);
     });
 
+    it("applies successive writes to one URL in order", () => {
+        expect(
+            reqs(`
+            const http = (e) => { let t = new URL(e); return ((t.protocol = t.protocol.replace(/^ws/i, "http")), (t.pathname = t.pathname.replace(/\\/+$/, "").replace(/\\/websocket$/i, "")), "" === t.pathname || "/" === t.pathname ? (t.pathname = "/api/send") : (t.pathname = t.pathname + "/api/send"), t.href); };
+            class C { constructor(u) { this.end = u + "/websocket"; this.http = http(this.end); } send(b) { return fetch(this.http, { method: "POST", body: b }); } }
+            new C("wss://db.example.net/live/v1").send(x); const v = new URL("https://h.example/v2/"); v.pathname += "items"; fetch(v);`)
+        ).toEqual(["GET https://h.example/v2/items", "POST https://db.example.net/live/v1/api/send"]);
+    });
+
     it("doesn't take maps held in a field or the browser's Cache for HTTP clients", () => {
         expect(
             reqs(`
-            function add(n, k, v) { n.tagMap.set(k, v); } function stop(e, x) { var t = e.tagMap.get("/" + x.path + "/$default"); e.provider.stop(t); }
+            class Tags { constructor() { this.tagMap = new Map(); } } function add(n, k, v) { n.tagMap.set(k, v); } function stop(e, x) { var t = e.tagMap.get("/" + x.path + "/$default"); e.provider.stop(t); }
             async function warm(r) { const c = await caches.open("start"); await c.put("/", r); }
             function user(e, id) { return e.http.get("/users/" + id); }
+            const i = { default: w.i }, j = { default: w.j }; i.default.set("k", 1); j.default.get("/me").then(show);
             add(w.a, "x", 1); stop(w.a, w.q); warm(w.r); user(w.z, 2).then(show);`)
-        ).toEqual(["GET /users/2"]);
+        ).toEqual(["GET /me", "GET /users/2"]);
     });
 
     it("takes a variable that gets and posts rooted paths for an HTTP client, and a discarded call for a request", () => {

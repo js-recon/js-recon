@@ -748,6 +748,7 @@ export const makeResolver = (g: FlowGraph) => {
         : true; // prettier-ignore
     const agree = (bs: (boolean | undefined)[]): boolean | undefined =>
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
+    const pathNow = new Map<FlowNode, string>(); // `new URL()` -> its path while the writes to it are applied
     let assumed = new Map<FlowNode, boolean>(); // tests whose outcome is being tried
     /** What `f` gives when these tests turn out so. Nothing found under an assumption is kept. */
     const assuming = <T>(tests: Map<FlowNode, boolean>, f: () => T): T => {
@@ -1109,7 +1110,8 @@ export const makeResolver = (g: FlowGraph) => {
             }
             case "rec": {
                 const own = v.props.get(key) ?? [];
-                return v.node ? uniqBy([...own, ...written(v, key)]) : own;
+                // while the writes to a URL are applied one by one, it has what the last of them gave
+                return v.node && !pathNow.has(v.node) ? uniqBy([...own, ...written(v, key)]) : own;
             }
             case "arr": {
                 if (!/^\d+$/.test(key)) return [];
@@ -1618,7 +1620,8 @@ export const makeResolver = (g: FlowGraph) => {
             props: new Map<string, Val[]>([
                 ["href", [str(href)]],
                 ["origin", [str(origin)]],
-                ["pathname", [str(pathOf(rest))]],
+                ["protocol", [str(/^[a-z][\w+.-]*:/i.exec(origin)?.[0] ?? hole("var protocol"))]],
+                ["pathname", [str(pathNow.get(node) ?? pathOf(rest))]],
                 ["search", [str(/\?[^#]*/.exec(rest)?.[0] ?? "")]],
                 ["hash", [str(/#[^]*/.exec(rest)?.[0] ?? "")]],
             ]),
@@ -1627,17 +1630,44 @@ export const makeResolver = (g: FlowGraph) => {
     const withAppended = (url: Val & { k: "rec" }): string => {
         const e = url.env; // where it was made: the parameters are appended there
         let href = textOf(url);
-        const uses = [...reached(url.node!)];
+        const uses = [...reached(url.node!)].sort((a, b) => a.start - b.start);
         // u.pathname = "/x", u.search = "a=1"
-        for (const part of ["pathname", "search"] as const)
+        const isPath = (x: FlowNode | undefined) =>
+            keyName(x ?? url.node!) === "pathname" && uses.includes(kid(x, "object")!);
+        // `if (u.pathname === "" || u.pathname === "/") u.pathname = "/x"; else u.pathname += "/x"`
+        const pathIs = (t: FlowNode | undefined, path: string): boolean | undefined => {
+            const [l, r] = [kid(t, "left"), kid(t, "right")];
+            if (t?.type === "LogicalExpression") {
+                const [a, b] = [pathIs(l, path), pathIs(r, path)];
+                return a === undefined || b === undefined ? undefined : t.operator === "||" ? a || b : a && b;
+            }
+            const to = isPath(l) ? constant(r) : isPath(r) ? constant(l) : undefined;
+            if (to?.k !== "str" || !/^[!=]==?$/.test(t!.operator ?? "") || !path.replace(HOLES, "")) return undefined;
+            return (to.s === path) === t!.operator!.startsWith("=");
+        };
+        for (const part of ["protocol", "pathname", "search"] as const)
             for (const x of uses) {
                 const w = x.key === "object" && keyName(x.parent!) === part ? x.parent! : undefined;
-                const a = w?.key === "left" && w.parent?.operator === "=" ? w.parent : undefined;
-                const tos = a && runs(a, e) !== false ? texts(ev(kid(a, "right"), e)) : [];
-                // `u = new URL(r); u.pathname = r.pathname + ".json"`: of all that `r` can be, the one this URL is
+                const a = w?.key === "left" && /^\+?=$/.test(w.parent?.operator ?? "") ? w.parent! : undefined;
+                if (!a || !url.node) continue;
                 const old = pathOf(splitUrl(href)[1]);
+                const tests = new Map(assumed);
+                for (let y = a; y.parent && !isFn(y.parent); y = y.parent) {
+                    const [t, known] = [guardOf(y), pathIs(guardOf(y), old)];
+                    if (t && known !== undefined) tests.set(t, known);
+                }
+                const outer = pathNow.get(url.node);
+                pathNow.set(url.node, old);
+                const tos = assuming(tests, () => (runs(a, e) !== false ? texts(ev(a.operator === "=" ? kid(a, "right") : a, e)) : [])); // prettier-ignore
+                if (outer === undefined) pathNow.delete(url.node);
+                else pathNow.set(url.node, outer);
+                // `u = new URL(r); u.pathname = r.pathname + ".json"`: of all that `r` can be, the one this URL is
                 const to = tos.find((t) => old.length > 1 && t.includes(old.replace(/\/$/, ""))) ?? tos[0];
                 if (to === undefined) continue;
+                if (part === "protocol") {
+                    if (/^https?:?$/.test(to)) href = href.replace(/^[a-z][\w+.-]*:/i, to.replace(/:?$/, ":"));
+                    continue;
+                }
                 const [, base, path, query] =
                     /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001)?([^?#]*)(\?[^#]*)?/i.exec(href)!;
                 href =

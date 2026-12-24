@@ -491,15 +491,17 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             )
         )
             return true;
+        // `this.tags = new Map()` in the constructor, `queue.tags.get(k)` in a function that is given the instance
+        const sets = r.writesOf(keyName(obj) ?? "").filter((w) => w.n.file === obj.file);
+        const isMap = (x: FlowNode) => /^(?:Weak)?(?:Map|Set)$/.test(kid(x, "callee")?.name ?? "");
+        if (obj.type === "MemberExpression" && sets.length && sets.every((w) => isMap(w.rhs))) return true;
         const root = (x: FlowNode): FlowNode => (x.type === "MemberExpression" ? root(kid(x, "object")!) : x);
         const at = root(obj);
         const same = (x: FlowNode) =>
             x.type === obj.type &&
             x.file === obj.file &&
-            (obj.type === "MemberExpression" && (keyName(obj)?.length ?? 0) > 3
-                ? keyName(x) === keyName(obj) // `a.tagMap.get(k)` here, `b.tagMap.set(k, v)` in another function
-                : root(x).decl === at.decl &&
-                  (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj)));
+            root(x).decl === at.decl &&
+            (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj));
         return ["has", "set", "clear", "keys", "entries", "getAll", "append", "removeAll", "peek"].some((k) =>
             r.callsNamed(k).some((d) => same(kid(kid(d, "callee"), "object")!))
         );
