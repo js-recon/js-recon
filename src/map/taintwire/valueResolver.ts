@@ -274,6 +274,31 @@ export const makeResolver = (g: FlowGraph) => {
         const key = a.operator === "=" && l?.type === "MemberExpression" ? keyName(l) : undefined;
         if (key !== undefined) add(memberWrites, key, { obj: kid(l, "object")!, rhs: kid(a, "right")!, n: a });
     }
+    // `for (const k in src) { const v = src[k]; out[k] = v; }`: `out` gets what `src` has
+    const copiedInto = new Map<FlowNode, { loop: FlowNode; src: FlowNode }[]>();
+    for (const a of g.ofType("AssignmentExpression")) {
+        const to = a.operator === "=" ? kid(a, "left") : undefined;
+        const k = to?.type === "MemberExpression" && to.computed ? kid(to, "property")?.decl : undefined;
+        const out = k && kid(to, "object")?.decl;
+        if (!out) continue;
+        let loop: FlowNode | undefined = a;
+        while (loop && !isFn(loop) && loop.type !== "ForInStatement") loop = loop.parent;
+        if (loop?.type !== "ForInStatement") continue;
+        const l = kid(loop, "left");
+        const src = kid(loop, "right");
+        const item = (x: FlowNode | undefined): boolean =>
+            x?.type === "MemberExpression" &&
+            !!x.computed &&
+            kid(x, "property")?.decl === k &&
+            kid(x, "object")?.decl === src!.decl;
+        const v = kid(a, "right");
+        if (
+            src?.decl &&
+            (l?.type === "VariableDeclaration" ? kid(kids(l, "declarations")[0], "id") : l?.decl) === k &&
+            (item(v) || (v?.type === "Identifier" && item(kid(v.decl?.parent, "init"))))
+        )
+            add(copiedInto, out, { loop, src });
+    }
     // Functions stored under a property name, to tell whether `x.name()` can only be one of them.
     const definedAs = new Map<string, FlowNode[]>();
     const propValueFn = (p: FlowNode) => (isFn(p) ? p : isFn(kid(p, "value")) ? kid(p, "value") : undefined);
@@ -301,7 +326,7 @@ export const makeResolver = (g: FlowGraph) => {
         for (let x = e; x; x = x.up) oldest = Math.min(oldest, x.id);
     };
     const cut = (depth = 0) => (cutAt = Math.min(cutAt, depth));
-    const pure = new Map<FlowNode, Val[]>();
+    let pure = new Map<FlowNode, Val[]>();
     let ctxMemo = new Map<FlowNode, Map<number, { vs: Val[]; oldest: number; cut: boolean }>>();
     const active = new Map<FlowNode, Map<number, number>>(); // node -> activation -> stack depth
 
@@ -723,11 +748,46 @@ export const makeResolver = (g: FlowGraph) => {
         : true; // prettier-ignore
     const agree = (bs: (boolean | undefined)[]): boolean | undefined =>
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
+    let assumed = new Map<FlowNode, boolean>(); // tests whose outcome is being tried
+    /** What `f` gives when these tests turn out so. Nothing found under an assumption is kept. */
+    const assuming = <T>(tests: Map<FlowNode, boolean>, f: () => T): T => {
+        const before = [assumed, pure, ctxMemo] as const;
+        [assumed, pure, ctxMemo] = [tests, new Map(), new Map()];
+        try {
+            return f();
+        } finally {
+            [assumed, pure, ctxMemo] = before;
+        }
+    };
+    const guardsMemo = new Map<FlowNode, Map<FlowNode, Set<FlowNode>>>(); // function -> test -> variables set under it
+    /**
+     * The tests before `n` that set more than one variable together: `if (id) { method = "PUT"; url += "/" + id }`.
+     * What those variables hold at `n` belongs together.
+     */
+    const jointTests = (n: FlowNode): FlowNode[] => {
+        const fn = enclosingFn(n);
+        if (!fn) return [];
+        if (!guardsMemo.size)
+            for (const [d, ws] of varWrites)
+                for (const w of ws)
+                    for (let x = w; x.parent && !isFn(x.parent); x = x.parent) {
+                        const test = guardOf(x);
+                        const f = test && enclosingFn(w);
+                        if (!f) continue;
+                        if (!guardsMemo.has(f)) guardsMemo.set(f, new Map());
+                        const tests = guardsMemo.get(f)!;
+                        tests.set(test, (tests.get(test) ?? new Set()).add(d));
+                    }
+        return [...(guardsMemo.get(fn) ?? [])].flatMap(([t, ds]) =>
+            ds.size > 1 && t.end <= n.start && !within(n, t.parent!) ? [t] : []
+        );
+    };
     let asks = 0; // predicates being followed
     const deciding = new Map<FlowNode, number>(); // tests being decided
     /** Whether a test holds, when what the caller passed decides it: `body ? "POST" : "GET"`, `if (opts.body) ...`. */
     const holds = (t: FlowNode | undefined, e?: Env): boolean | undefined => {
         // a test can depend on itself: `if (this.x) this.x = f(this.x)`
+        if (t && assumed.has(t)) return assumed.get(t);
         const busy = (t && deciding.get(t)) ?? 0;
         if (!t || busy > 1) return undefined;
         deciding.set(t, busy + 1);
@@ -818,6 +878,13 @@ export const makeResolver = (g: FlowGraph) => {
     const exits = (n: FlowNode | undefined): boolean =>
         /^(?:Return|Throw)Statement$/.test(n?.type ?? "") ||
         (n?.type === "BlockStatement" && exits(last(kids(n, "body"))));
+    /** The test that decides whether `x` runs, when `x` is a branch or the right side of `&&` or `||`. */
+    const guardOf = (x: FlowNode): FlowNode | undefined => {
+        const p = x.parent!;
+        return p.type === "LogicalExpression" && x.key === "right" ? kid(p, "left")
+            : (p.type === "IfStatement" || p.type === "ConditionalExpression") && x.key !== "test" ? kid(p, "test")
+            : undefined; // prettier-ignore
+    };
     /** Whether the code around `n`, up to its function, lets it run when `given` runs; undefined when that isn't known. */
     const runs = (n: FlowNode, e?: Env, given?: FlowNode): boolean | undefined => {
         let sure: boolean | undefined = true;
@@ -837,10 +904,7 @@ export const makeResolver = (g: FlowGraph) => {
                 for (const s of kids(p, "body").slice(0, x.idx))
                     if (s.type === "IfStatement" && exits(kid(s, "consequent")) && holds(kid(s, "test"), e))
                         return false;
-            const test =
-                p.type === "LogicalExpression" && x.key === "right" ? kid(p, "left")
-                : (p.type === "IfStatement" || p.type === "ConditionalExpression") && x.key !== "test" ? kid(p, "test")
-                : undefined; // prettier-ignore
+            const test = guardOf(x);
             if (!test || (given && within(given, x))) continue;
             const t = holds(test, e);
             if (t === undefined) sure = undefined;
@@ -863,9 +927,20 @@ export const makeResolver = (g: FlowGraph) => {
         }
         return false;
     };
+    const stepsMemo = new Map<FlowNode, boolean>();
+    const inSteps = (d: FlowNode, ws: FlowNode[]): boolean => {
+        if (!stepsMemo.has(d)) {
+            const reads = (x: FlowNode): boolean =>
+                (x.type === "Identifier" && x.decl === d) || (!isFn(x) && x.kids.some(reads));
+            stepsMemo.set(d, ws.some((w) => w.operator === "+=" || (w.operator === "=" && reads(kid(w, "right")!)))); // prettier-ignore
+        }
+        return stepsMemo.get(d)!;
+    };
+    const underTest = (ws: FlowNode[]): boolean =>
+        assumed.size > 0 && ws.some((w) => [...assumed.keys()].some((t) => within(w, t.parent!)));
     /**
-     * What a string built with `+=` holds where `n` reads it: the writes before `n`, last first, up to one that surely
-     * ran. `u = "/a"; if (id) u += "/" + id; u += ".json"` is `/a.json` or `/a/<id>.json`, never `/a`.
+     * What a variable built up in steps (`u += x`, `u = f(u)`) or set under a test that is being tried holds where `n`
+     * reads it: the writes before `n`, last first, up to one that surely ran. `u = "/a"; if (id) u += "/" + id; u += ".json"` is `/a.json` or `/a/<id>.json`, never `/a`.
      */
     const builtUp = (n: FlowNode, e?: Env): Val[] | undefined => {
         const d = n.decl;
@@ -874,7 +949,7 @@ export const makeResolver = (g: FlowGraph) => {
         if (
             !d ||
             !ws.length ||
-            !(param || (d.parent?.type === "VariableDeclarator" && ws.some((w) => w.operator === "+=")))
+            !(param || (d.parent?.type === "VariableDeclarator" && (inSteps(d, ws) || underTest(ws))))
         )
             return undefined;
         const fn = enclosingFn(n);
@@ -894,11 +969,18 @@ export const makeResolver = (g: FlowGraph) => {
             return at;
         };
         let floor = 0;
+        const replaced: FlowNode[] = []; // `if (a) { t = f(t); t = g(t); }`: when the block ran, its last write counts
         for (const w of ws.filter((x) => x.end <= n.start).sort((a, b) => b.start - a.start)) {
             if (w.end <= floor) return uniqBy(out);
+            if (replaced.some((b) => within(w, b))) continue;
             const ran = runs(w, e, n);
             if (ran === false) continue;
-            if (ran === undefined && !repeats(w)) floor = Math.max(floor, branches(w)?.start ?? 0);
+            if (ran === undefined && !repeats(w)) {
+                floor = Math.max(floor, branches(w)?.start ?? 0);
+                let block = w;
+                while (block.parent && !isFn(block.parent) && !guardOf(block)) block = block.parent;
+                replaced.push(block);
+            }
             out.push(...ev(w, e));
             if (ran && !repeats(w)) return uniqBy(out);
         }
@@ -1290,6 +1372,12 @@ export const makeResolver = (g: FlowGraph) => {
         if (key === "then") return recv().filter((v) => v.k !== "unk");
         return [];
     };
+    /** `(...xs)`: the arguments from the `i`th on. */
+    const restOf = (frame: Env, i: number): Val[] | undefined => {
+        const items: Val[][] = [];
+        for (let a = frame.arg(i); a && items.length < 16; a = frame.arg(i + items.length)) items.push(a);
+        return items.length ? [{ k: "list", items }] : undefined;
+    };
     const evalDecl = (d: FlowNode, e?: Env, first = false): Val[] => {
         const p = d.parent;
         if (p && d.key === "id") {
@@ -1302,7 +1390,7 @@ export const makeResolver = (g: FlowGraph) => {
         const out: Val[] = [];
         if (slot && root && at && isFn(at) && root.key === "params") {
             const frame = frameOf(at, e);
-            const got = slot.rest && !slot.steps.length ? undefined : frame?.arg(root.idx);
+            const got = slot.rest && !slot.steps.length ? frame && restOf(frame, root.idx) : frame?.arg(root.idx);
             if (frame) {
                 if (got) {
                     const vs = project(got, slot);
@@ -1472,6 +1560,7 @@ export const makeResolver = (g: FlowGraph) => {
             return path;
         const origin = /^((?:[a-z][\w+.-]*:)?\/\/[^/]*|\uE000[^\uE001]*\uE001)/i.exec(base)?.[0] ?? "";
         if (path.startsWith("/")) return origin + path;
+        if (origin && path.startsWith(origin)) return path; // resolved against this base before
         // may be absolute itself, more likely so with the page as its base
         if (path.startsWith(OPEN) && /^\uE000[^\uE001]*(?:location|document|import\.meta)/.test(base)) return path;
         const dir = base
@@ -1687,6 +1776,16 @@ export const makeResolver = (g: FlowGraph) => {
                         },
                     ];
             }
+            if (key === "reduce" && args[1]) {
+                const fs = a(0).filter((f) => f.k === "fn") as { node: FlowNode; env?: Env }[];
+                const all = items();
+                if (fs.length !== 1 || all.length > 8) return undefined;
+                const got = all.reduce<Val[]>(
+                    (acc, x) => apply(fs[0], (j) => (j === 0 ? acc : j === 1 ? x : undefined), e),
+                    a(1)
+                );
+                return got.some((v) => v.k !== "unk" && v.k !== "nil") ? got : undefined;
+            }
             if (key === "concat")
                 return [
                     {
@@ -1729,6 +1828,9 @@ export const makeResolver = (g: FlowGraph) => {
                     if (from instanceof RegExp && isFn(args[1]))
                         return [str(s.replace(from, (m) => (/^(?:%[a-z]|\{\d*\})$/.test(m) ? hole("var arg") : m)))];
                     if (from === undefined || !to.length || from === "") return [recv];
+                    // `"/carts/{id}".replace("{id}", id)`: an id that starts out as "" isn't known yet
+                    const slot = typeof from === "string" ? /^(?:\{(\w+)\}|:(\w+))$/.exec(from) : null;
+                    if (slot) to.forEach((t, i) => t || (to[i] = hole(`var ${slot[1] ?? slot[2]}`)));
                     return to.map((t) =>
                         str(
                             key === "replaceAll" && typeof from === "string"
@@ -1764,6 +1866,12 @@ export const makeResolver = (g: FlowGraph) => {
                 case "substring":
                 case "substr": {
                     const ns = args.map((_, i) => a(i)[0]);
+                    // `(id + ".md").slice(0, -3)`: of the text at each end only what is known can be cut
+                    const [from, to] = ns.map((x) => (x?.k === "num" ? x.n : NaN));
+                    if (!known && key === "slice" && from >= 0 && from <= s.indexOf(OPEN) && (!args[1] || to < 0)) {
+                        const keep = s.lastIndexOf("\uE001") + 1;
+                        return [str(s.slice(from, args[1] ? Math.max(keep, s.length + to) : undefined))];
+                    }
                     if (!known || !ns.every((x) => x?.k === "num")) return [recv];
                     return [
                         str(
@@ -2005,6 +2113,8 @@ export const makeResolver = (g: FlowGraph) => {
             case "YieldExpression":
                 return ev(kid(n, "argument"), e);
             case "UnaryExpression":
+                if (n.operator === "-" && kid(n, "argument")?.type === "NumericLiteral")
+                    return [{ k: "num", n: -Number(kid(n, "argument")!.value) }];
                 return n.operator === "void" ? [NIL] : [unknown(n)];
             case "AssignmentExpression": {
                 const right = kid(n, "right")!;
@@ -2071,16 +2181,11 @@ export const makeResolver = (g: FlowGraph) => {
             case "CallExpression":
                 return evalCall(n, e);
             case "Identifier": {
-                if (n.decl)
-                    return (
-                        builtUp(n, e) ??
-                        (n.from.length
-                            ? evAll(
-                                  n.from.map((f) => f),
-                                  e
-                              )
-                            : ev(n.decl, e))
-                    );
+                if (n.decl) {
+                    const vs = builtUp(n, e) ?? (n.from.length ? evAll(n.from, e) : ev(n.decl, e));
+                    const more = (copiedInto.get(n.decl) ?? []).filter((c) => c.loop.end <= n.start);
+                    return more.length ? [{ k: "merge", layers: [vs, evAll(more.map((c) => c.src), e)] }] : vs; // prettier-ignore
+                }
                 if (n.from.length || slotOf(n)?.root.parent) {
                     const isDecl =
                         n.key === "id" ||
@@ -2604,6 +2709,8 @@ export const makeResolver = (g: FlowGraph) => {
         urlTexts,
         render,
         perContext,
+        jointTests,
+        assuming,
         partial: () => partial,
         quiet,
         acrossCallers,

@@ -726,6 +726,53 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /dirs/", "GET sync/[var id]/diff/", "POST /dirs/", "POST https://h.example/ping"]);
     });
 
+    it("pairs the method and the URL set under one test", () => {
+        expect(
+            reqs(`
+            const save = async (s) => { let m = "POST", u = "/api/shops"; s.id && ((m = "PUT"), (u = \`/api/shops/\${s.id}\`)); await $fetch(u, { method: m, body: s }); }; save(x);
+            function set(on) { var method = "POST", del = ""; if (!on) { method = "DELETE"; del = "/" + v.id; } jQuery.ajax({ url: "/srv/tags" + del, method: method, data: { on } }); } set(v.on);`)
+        ).toEqual([
+            "DELETE /srv/tags/[MemberExpression -> v.id]",
+            "POST /api/shops",
+            "POST /srv/tags",
+            "PUT /api/shops/[MemberExpression -> x.id]",
+        ]);
+    });
+
+    it("keeps only the last step of a variable changed in steps", () => {
+        expect(
+            reqs(`
+            function file(e) { let t = e.replace(/\\.html$/, ""); if (((t = decodeURIComponent(t)), inBrowser)) { t = (t.slice(1) || "index") + ".md"; let r = MAP[t]; if (r || ((t = t.slice(0, -3) + "_index.md"), (r = MAP[t])), !r) return null; t = \`/assets/\${t}\`; } return t; }
+            fetch(file(p.path));`)
+        ).toEqual([
+            "GET /assets/[call:e.replace()].md",
+            "GET /assets/[call:e.replace()]_index.md",
+            "GET /assets/index.md",
+            "GET /assets/index_index.md",
+        ]);
+    });
+
+    it("merges options with a defaults helper: rest parameters, reduce and copy loops", () => {
+        expect(
+            reqs(`
+            function one(e, t) { const i = Object.assign({}, t); for (const s in e) { const o = e[s]; o != null && (i[s] = o); } return i; }
+            const defaults = (...t) => t.reduce((n, r) => one(n, r), {});
+            const call = (u, o) => $fetch(u, defaults(o, { baseURL: "/base", headers: {} })); const login = (b) => call("auth/login", { method: "post", body: b }); login(x.y);`)
+        ).toEqual(["POST /base/auth/login"]);
+    });
+
+    it("doesn't lose a path parameter that starts out empty, or put a query or a host in the path", () => {
+        expect(
+            reqs(`
+            const cart = ref(""); function add(r) { let s = "/api/carts/{cartId}/items"; s = s.replace("{cartId}", encodeURIComponent("" + r)); return fetch(s, { method: "POST" }); } add(cart.value);
+            fetch("https://" + a.hostname + a.pathname + "/list" + a.search + "&rich=1"); const b = tags[0].href; fetch(new URL(new URL(z.url + "/data.json", b).href, b));`)
+        ).toEqual([
+            "GET [MemberExpression -> tags.0.href]/[MemberExpression -> z.url]/data.json",
+            "GET https://[MemberExpression -> a.hostname]/[MemberExpression -> a.pathname]/list?rich=1",
+            "POST /api/carts/[var cartId]/items",
+        ]);
+    });
+
     it("follows a client stored as the global $fetch, with its base", () => {
         expect(
             reqs(`

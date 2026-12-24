@@ -66,6 +66,8 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
         .replace(/^\/\/(?=[\w-]+(?:\/|$))(?!localhost\b)/, "/")
         // `https://${db}${path}.json`: hosts don't end like that
         .replace(/^((?:https?:)?\/\/\[[^\][]*\])(?=(?:\[[^\][]*\])+\.(?:json|js|xml|html?|php|txt)(?:[?#]|$))/i, "$1/")
+        // `"https://" + a.hostname + a.pathname`
+        .replace(/^((?:https?:)?\/\/\[[^\][]*\])(?=\[[^\][]*\.pathname\])/, "$1/")
         .replace(/^\.(?=\/)/, "");
     const literal = url.replace(HOLE, "");
     if (/[\t\n\r<>"`\\^|]/.test(literal)) return undefined;
@@ -73,11 +75,19 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
     if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return undefined; // data:, blob:, javascript:, ws:
     const [, host = "", rest] = /^((?:https?:)?\/\/[^/?#]*|(?:\[[^\][]*\])+)?([^]*)$/i.exec(url)!;
     // `url + "&page=2"`: the unknown part already has the `?`
-    const cut = rest.search(/[?#]|(?:^|(?<=\]))&(?=[\w.-]+=)/);
+    const cut = rest.search(/[?#]|(?:^|(?<=\]))&(?=[\w.-]+=)|\[[^\][]*\.search\](?=&|$)/);
     // servers read `//` and `/./` as `/`
     const path = (cut < 0 ? rest : rest.slice(0, cut)).replace(/(?<!:)\/(?:\.?\/)+/g, "/");
     const words = path.replace(HOLE, "");
-    const clean = host + path + (cut < 0 ? "" : rest.slice(cut).replace(/^&/, "?"));
+    // the text of an unknown `u.search` starts with its `?`
+    const query =
+        cut < 0
+            ? ""
+            : rest
+                  .slice(cut)
+                  .replace(/^\[[^\][]*\.search\]/, "")
+                  .replace(/^&/, "?");
+    const clean = host + path + query;
     if (/^(?:https?:)?\/\//i.test(host)) {
         if (!/\/\/[\w[-]/.test(host)) return undefined;
         // reserved for documentation (RFC 2606): a placeholder until the real URL is set
@@ -245,39 +255,53 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                 seen.add(key);
             }
         };
-        r.perContext(
+        const joint = r.jointTests(n).slice(-2);
+        type Read = { urls: string[]; req: Request };
+        r.perContext<Read[]>(
             () => {
-                const req = read();
-                if (!req) return undefined;
-                let { opts } = req;
-                const urls: string[] = [];
-                for (const v of req.url) {
-                    if (v.k === "inst" && v.glob === "Request" && v.node) {
-                        const [u, o] = kids(v.node, "arguments");
-                        urls.push(...r.strings(u, v.env));
-                        const own = o ? ev(o, v.env) : [];
-                        if (own.length)
-                            opts = {
-                                config: [{ k: "merge", layers: [own, opts.config] }],
-                                methods: methodsOf([...opts.config, ...own], "GET"),
-                            };
-                    } else urls.push(...r.urlTexts(v));
-                }
-                const bases = r.quiet(() => req.base?.() ?? []);
-                // the app's default base only goes in front of what is a request without it
-                const all = urls.flatMap((u) =>
-                    (bases.length && (sure !== "likely" || endpointUrl(asText(u), sure)) ? bases : [""]).map((b) =>
-                        withBase(b, u)
-                    )
+                const got = once();
+                if (!got || !joint.length || got.urls.length < 2 || got.req.opts.methods.length < 2)
+                    return got && { value: [got], texts: got.texts };
+                // `method = "POST"; if (id) { method = "PUT"; url += "/" + id }`: the POST is to the URL without the id
+                const tries = joint.reduce<Map<FlowNode, boolean>[]>(
+                    (ms, t) => ms.flatMap((m) => [true, false].map((x) => new Map(m).set(t, x))),
+                    [new Map()]
                 );
-                // options that aren't known at all may set the method
-                const config = opts.config.filter((v) => v.k === "unk").map(textOf);
-                return { value: { urls: all, req: { ...req, opts } }, texts: [...all, ...opts.methods, ...config] };
+                const each = tries.flatMap((m) => r.assuming(m, once) ?? []);
+                return { value: each.length ? each : [got], texts: got.texts };
             },
-            (x, via) => add(x.urls, x.req, via),
+            (xs, via) => xs.forEach((x) => add(x.urls, x.req, via)),
             undefined,
             n
         );
+        function once(): (Read & { texts: string[] }) | undefined {
+            const req = read();
+            if (!req) return undefined;
+            let { opts } = req;
+            const urls: string[] = [];
+            for (const v of req.url) {
+                if (v.k === "inst" && v.glob === "Request" && v.node) {
+                    const [u, o] = kids(v.node, "arguments");
+                    urls.push(...r.strings(u, v.env));
+                    const own = o ? ev(o, v.env) : [];
+                    if (own.length)
+                        opts = {
+                            config: [{ k: "merge", layers: [own, opts.config] }],
+                            methods: methodsOf([...opts.config, ...own], "GET"),
+                        };
+                } else urls.push(...r.urlTexts(v));
+            }
+            const bases = r.quiet(() => req.base?.() ?? []);
+            // the app's default base only goes in front of what is a request without it
+            const all = urls.flatMap((u) =>
+                (bases.length && (sure !== "likely" || endpointUrl(asText(u), sure)) ? bases : [""]).map((b) =>
+                    withBase(b, u)
+                )
+            );
+            // options that aren't known at all may set the method
+            const config = opts.config.filter((v) => v.k === "unk").map(textOf);
+            return { urls: all, req: { ...req, opts }, texts: [...all, ...opts.methods, ...config] };
+        }
         // A caller that isn't known leaves `/api[var u]` next to the `/api/users` of one that is: it says nothing more.
         // But `/runs/${id}` of a method nobody calls is not a guess at the `/runs/batch` of another method.
         const closed = mine.flatMap(({ call, raw, via }) =>

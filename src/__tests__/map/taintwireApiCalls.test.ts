@@ -132,7 +132,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
 
     it("terminates on self-referencing value flow", () => {
         const calls = resolve('let u = "/api/a"; u = u + "/b"; fetch(u);');
-        expect(calls[0].urls).toContain("/api/a");
+        expect(calls[0].urls).toEqual(["/api/a/b"]);
     });
 
     it("treats $fetch (ofetch / Nuxt) like fetch", () => {
