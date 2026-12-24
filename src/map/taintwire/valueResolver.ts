@@ -77,7 +77,7 @@ const MAX_VALUES = 48;
 const MAX_STACK = 120;
 const STEPS_PER_VALUE = 10_000;
 // Work per request: past the first limit contexts aren't split further, past the second the rest are left out.
-const STEPS_PER_REQUEST = 150_000;
+const STEPS_PER_REQUEST = 600_000;
 const MAX_CONTEXTS = 3000;
 
 // Array methods whose callback gets the receiver's elements.
