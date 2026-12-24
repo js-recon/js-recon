@@ -60,7 +60,7 @@ export type Val =
     | { k: "inst"; cls?: FlowNode; glob?: string; node?: FlowNode; env?: Env; who?: FlowNode }
     /** Values made by a builtin or a library model rather than by one literal. */
     | { k: "list"; items: Val[][] }
-    | { k: "rec"; props: Map<string, Val[]>; node?: FlowNode }
+    | { k: "rec"; props: Map<string, Val[]>; node?: FlowNode; env?: Env }
     /** Spread / Object.assign: later layers win. */
     | { k: "merge"; layers: Val[][] }
     /** JSON.stringify(of). */
@@ -223,6 +223,7 @@ export interface CallSite {
 export const makeResolver = (g: FlowGraph) => {
     // ---- indexes -------------------------------------------------------------------------------------------------
     const memberCalls = new Map<string, FlowNode[]>(); // key -> calls `<x>.key(...)`
+    const varWrites = new Map<FlowNode, FlowNode[]>(); // declaration -> assignments to the variable
     const memberWrites = new Map<string, { obj: FlowNode; rhs: FlowNode; n: FlowNode }[]>(); // key -> `<x>.key = rhs`
     const add = <K, T>(m: Map<K, T[]>, k: K, v: T) => (m.has(k) ? m.get(k)!.push(v) : m.set(k, [v]));
     const pulledCalls = new Map<string, FlowNode[]>(); // key -> calls `f(...)` of `const { key: f } = <x>`
@@ -237,6 +238,7 @@ export const makeResolver = (g: FlowGraph) => {
     }
     for (const a of g.ofType("AssignmentExpression")) {
         const l = kid(a, "left");
+        if (l?.decl) add(varWrites, l.decl, a);
         const key = a.operator === "=" && l?.type === "MemberExpression" ? keyName(l) : undefined;
         if (key !== undefined) add(memberWrites, key, { obj: kid(l, "object")!, rhs: kid(a, "right")!, n: a });
     }
@@ -363,36 +365,66 @@ export const makeResolver = (g: FlowGraph) => {
     const thisWrites = new Map<FlowNode, Map<string, FlowNode[]>>(); // class -> key -> values assigned to `this.key`
     const ownerMemo = new Map<FlowNode, FlowNode | undefined>();
     /** The class (or ES5 constructor function) whose instances are `this` in `fn`, or the object literal `fn` is a method of. */
+    /** Where the function goes: past `(f = ..., function () {})`. */
+    const seat = (fn: FlowNode): FlowNode => {
+        const p = fn.parent;
+        return p?.type === "SequenceExpression" && last(kids(p, "expressions")) === fn ? seat(p) : fn;
+    };
     const ownerOf = (fn: FlowNode): FlowNode | undefined => {
         if (ownerMemo.has(fn)) return ownerMemo.get(fn);
         ownerMemo.set(fn, undefined); // ev() below can come back here
-        const p = fn.parent;
+        const p = seat(fn).parent;
         let owner: FlowNode | undefined;
         if (fn.type === "ClassMethod" || fn.type === "ClassPrivateMethod") owner = p?.parent;
         else if (fn.type === "ObjectMethod") owner = p;
-        else if (p?.type === "ObjectProperty" && fn.key === "value") {
+        else if (p?.type === "ObjectProperty" && seat(fn).key === "value") {
             // Babel's createClass(C, [{key: "m", value: function () {}}])
             const o = p.parent!;
             const named = keyName(p) === "value" && kids(o, "properties").find((q) => keyName(q) === "key");
             const list = named && o.parent?.type === "ArrayExpression" ? o.parent : undefined;
             const make = list?.parent?.type === "CallExpression" ? list.parent : undefined;
             owner = make ? ev(kids(make, "arguments")[0]).flatMap((v) => (v.k === "fn" ? [v.node] : []))[0] : o;
-        } else if (p?.type === "AssignmentExpression" && fn.key === "right") {
+        } else if (p?.type === "AssignmentExpression" && seat(fn).key === "right") {
             // C.prototype.m = function () {}
             const l = kid(p, "left")!;
             const o = kid(l, "object");
             if (o?.type === "MemberExpression" && keyName(o) === "prototype")
                 owner = ev(kid(o, "object")).flatMap((v) => (v.k === "fn" || v.k === "cls" ? [v.node] : []))[0];
         }
+        // `f = wrap(function () { this... })` run as `f.apply(this, arguments)` in a method
+        if (!owner && fn.type === "FunctionExpression" && fn.key === "arguments") {
+            const by = callersOf(fn).find(
+                (s) =>
+                    /^(?:apply|call)$/.test(keyName(kid(s.call, "callee")) ?? "") &&
+                    kids(s.call, "arguments")[0]?.type === "ThisExpression"
+            );
+            const outer = by && thisScope(by.call);
+            owner = outer && ownerOf(outer);
+            if (!by) siteMemo.delete(fn); // looked up before its owner was known
+        }
         // an ES5 constructor: `new F()` exists or it assigns to this
         if (!owner && (fn.type === "FunctionDeclaration" || fn.type === "FunctionExpression")) owner = fn;
         ownerMemo.set(fn, owner);
         return owner;
     };
+    /**
+     * Whether `fn` runs with the `this` of the code around it: `(function () {}).bind(this)`, and the generator helpers'
+     * `__awaiter(this, ..., function* () {})`, `__generator(this, function () {})`, `wrap(function () {}, outer, this)`.
+     */
+    const keepsThis = (fn: FlowNode): boolean => {
+        const p = fn.parent;
+        const call = fn.key === "object" && keyName(p) === "bind" && p?.key === "callee" ? p.parent : p;
+        return (
+            call?.type === "CallExpression" &&
+            (fn.key === "arguments" || fn.key === "object") &&
+            kids(call, "arguments").some((a) => a.type === "ThisExpression")
+        );
+    };
     /** The non-arrow function (or class field) `n`'s `this` belongs to. */
     const thisScope = (n: FlowNode): FlowNode | undefined => {
         let p = n.parent;
-        while (p && !((isFn(p) && p.type !== "ArrowFunctionExpression") || p.type === "ClassProperty")) p = p.parent;
+        while (p && !((isFn(p) && p.type !== "ArrowFunctionExpression" && !keepsThis(p)) || p.type === "ClassProperty"))
+            p = p.parent;
         return p;
     };
     const thisOf = (n: FlowNode, e?: Env): Val[] => {
@@ -431,6 +463,35 @@ export const makeResolver = (g: FlowGraph) => {
         isFn(cls)
             ? cls
             : kids(kid(cls, "body"), "body").find((m) => m.type === "ClassMethod" && m.kind === "constructor");
+
+    let globals: Map<string, FlowNode[]> | undefined;
+    /**
+     * What every Vue component has as `this.$x`: `Vue.prototype.$x = v`, `app.config.globalProperties.$x = v`, and
+     * `inject("x", v)` in a Nuxt plugin `(context, inject) => {}`.
+     */
+    const injected = () => {
+        if (!globals) {
+            globals = new Map();
+            for (const [key, ws] of memberWrites)
+                if (key.startsWith("$"))
+                    for (const w of ws)
+                        if (/^(?:prototype|globalProperties)$/.test(keyName(w.obj) ?? "")) add(globals, key, w.rhs);
+            for (const c of g.ofType("CallExpression")) {
+                const [name, v] = kids(c, "arguments");
+                const f = kid(c, "callee")?.decl;
+                if (
+                    v &&
+                    name.type === "StringLiteral" &&
+                    f?.key === "params" &&
+                    f.idx === 1 &&
+                    f.parent &&
+                    isFn(f.parent)
+                )
+                    add(globals, `$${name.value}`, v);
+            }
+        }
+        return globals;
+    };
 
     let subs: Map<FlowNode, FlowNode[]> | undefined;
     /** class -> the classes that extend it. */
@@ -502,6 +563,8 @@ export const makeResolver = (g: FlowGraph) => {
             const obj = kid(n, "object")!;
             const key = keyName(n);
             if (key === undefined) return undefined;
+            const own = obj.type === "Identifier" && obj.decl?.from[0]?.type === "ObjectExpression";
+            if (own && memberWrites.has(key)) return undefined;
             if (obj.type === "Identifier" && obj.name === "arguments" && !obj.decl) {
                 const fn = /^\d+$/.test(key) ? thisScope(n) : undefined;
                 return fn && from(fn, Number(key));
@@ -509,6 +572,8 @@ export const makeResolver = (g: FlowGraph) => {
             const next = passed(obj, e, depth + 1)?.map((v) => propOrNil(v, key));
             return next && !next.some((x) => !x) ? next.flatMap((x) => x!) : undefined;
         }
+        // `const o = {...opts}; if (o.json) ...`: only what `o` starts with
+        if (n.type === "ObjectExpression") return [{ k: "obj", node: n, env: e }];
         if (n.type !== "Identifier" || !n.decl) return undefined;
         const slot = slotOf(n.decl);
         const fn = slot?.root.parent;
@@ -523,6 +588,7 @@ export const makeResolver = (g: FlowGraph) => {
     /** `v.key`, [NIL] when `v` surely has no such property, undefined when that isn't known. */
     const propOrNil = (v: Val, key: string): Val[] | undefined => {
         if (v.k === "nil") return [NIL];
+        if (v.k === "str" && key === "length" && !v.s.includes(OPEN)) return [{ k: "num", n: v.s.length }];
         const got = prop(v, key);
         return got.length ? got : v.k === "obj" || v.k === "rec" ? [NIL] : undefined;
     };
@@ -535,6 +601,7 @@ export const makeResolver = (g: FlowGraph) => {
         : true; // prettier-ignore
     const agree = (bs: (boolean | undefined)[]): boolean | undefined =>
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
+    let asks = 0; // predicates being followed
     /** Whether a test holds, when what the caller passed decides it: `body ? "POST" : "GET"`, `if (opts.body) ...`. */
     const holds = (t: FlowNode | undefined, e?: Env): boolean | undefined => {
         if (!t) return undefined;
@@ -549,6 +616,19 @@ export const makeResolver = (g: FlowGraph) => {
             if (a === stop) return stop;
             const b = holds(r, e);
             return b === stop ? stop : a === undefined ? a : b;
+        }
+        // `isEmpty(id) || (url += "/" + id)`: a one-expression predicate of the app's
+        if (t.type === "CallExpression") {
+            const fs = asks < 3 ? ev(kid(t, "callee"), e).filter((v) => v.k === "fn") : [];
+            const f = fs.length === 1 && fs[0].k === "fn" ? fs[0] : undefined;
+            const rs = f ? returnsOf(f.node) : [];
+            if (!f || rs.length !== 1) return undefined;
+            asks++;
+            try {
+                return holds(rs[0], env(f.node, argsOf(t, e), f.env));
+            } finally {
+                asks--;
+            }
         }
         if (t.type !== "BinaryExpression") return agree((passed(t, e) ?? [{ k: "unk", label: "" } as Val]).map(truthy));
         // arguments.length > 1
@@ -583,8 +663,8 @@ export const makeResolver = (g: FlowGraph) => {
         );
         return same === undefined ? same : t.operator!.startsWith("=") ? same : !same;
     };
-    /** Whether the code around `n`, up to its function, lets it run; undefined when that isn't known. */
-    const runs = (n: FlowNode, e?: Env): boolean | undefined => {
+    /** Whether the code around `n`, up to its function, lets it run when `given` runs; undefined when that isn't known. */
+    const runs = (n: FlowNode, e?: Env, given?: FlowNode): boolean | undefined => {
         let sure: boolean | undefined = true;
         for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
             const p = x.parent;
@@ -592,13 +672,47 @@ export const makeResolver = (g: FlowGraph) => {
                 p.type === "LogicalExpression" && x.key === "right" ? kid(p, "left")
                 : (p.type === "IfStatement" || p.type === "ConditionalExpression") && x.key !== "test" ? kid(p, "test")
                 : undefined; // prettier-ignore
-            if (!test) continue;
+            if (!test || (given && within(given, x))) continue;
             const t = holds(test, e);
             if (t === undefined) sure = undefined;
             else if (t === (x.key === "alternate" || (p.type === "LogicalExpression" && p.operator === "||")))
                 return false;
         }
         return sure;
+    };
+
+    /** Whether `n` is in a loop or a switch case: it runs any number of times. Not the generator runtime's `for (;;) switch`. */
+    const repeats = (n: FlowNode): boolean => {
+        for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
+            const p = x.parent;
+            if (
+                /^(?:For(?:In|Of)|While|DoWhile)Statement$/.test(p.type) ||
+                (p.type === "ForStatement" && kid(p, "test"))
+            )
+                return true;
+            if (p.type === "SwitchStatement" && kid(p, "discriminant")?.type !== "AssignmentExpression") return true;
+        }
+        return false;
+    };
+    /**
+     * What a string built with `+=` holds where `n` reads it: the writes before `n`, last first, up to one that surely
+     * ran. `u = "/a"; if (id) u += "/" + id; u += ".json"` is `/a.json` or `/a/<id>.json`, never `/a`.
+     */
+    const builtUp = (n: FlowNode, e?: Env): Val[] | undefined => {
+        const d = n.decl;
+        const ws = (d && varWrites.get(d)) ?? [];
+        if (d?.parent?.type !== "VariableDeclarator" || !ws.some((w) => w.operator === "+=")) return undefined;
+        const fn = enclosingFn(n);
+        if (ws.some((w) => enclosingFn(w) !== fn)) return undefined;
+        const out: Val[] = [];
+        for (const w of ws.filter((x) => x.end <= n.start).sort((a, b) => b.start - a.start)) {
+            const ran = runs(w, e, n);
+            if (ran === false) continue;
+            out.push(...ev(w, e));
+            if (ran && !repeats(w)) return uniqBy(out);
+        }
+        out.push(...ev(kid(d.parent, "init"), e));
+        return out.length ? uniqBy(out) : undefined;
     };
 
     // ---- properties ------------------------------------------------------------------------------------------------
@@ -712,8 +826,12 @@ export const makeResolver = (g: FlowGraph) => {
                 }
                 return written(v, key);
             }
-            case "fn":
-                return key === "prototype" ? [{ k: "inst", cls: v.node }] : written(v, key);
+            case "fn": {
+                if (key === "prototype") return [{ k: "inst", cls: v.node }];
+                const own = written(v, key);
+                const m = own.length ? undefined : compiledMethod(v.node, key, 2);
+                return m ? [{ k: "fn", node: m }] : own;
+            }
             case "inst":
                 return v.cls ? field(v, key, depth) : [];
             case "client":
@@ -756,6 +874,14 @@ export const makeResolver = (g: FlowGraph) => {
         }
         return [];
     };
+    /** The method `key` in Babel's `createClass(C, [{key, value: function () {}}], [statics])`: argument 1 or 2. */
+    const compiledMethod = (cls: FlowNode, key: string, list: 1 | 2): FlowNode | undefined =>
+        (definedAs.get("value") ?? []).find((f) => {
+            if (f.parent?.type !== "ObjectProperty" || ownerOf(f) !== cls) return false;
+            const o = f.parent.parent!;
+            const named = kids(o, "properties").find((q) => keyName(q) === "key");
+            return o.parent?.idx === list && ev(kid(named, "value")).some((x) => x.k === "str" && x.s === key);
+        });
     /** `this.key` of an instance: fields, methods, accessors, `this.key = v` anywhere in the class, then the superclass. */
     const field = (v: Val & { k: "inst" }, key: string, depth: number): Val[] => {
         const cls = v.cls!;
@@ -787,13 +913,8 @@ export const makeResolver = (g: FlowGraph) => {
             // C.prototype.key = f, C.prototype = {key: f}, createClass(C, [{key, value}])
             const proto = written({ k: "inst", cls }, key);
             if (proto.length) return proto;
-            for (const f of definedAs.get("value") ?? [])
-                if (f.parent?.type === "ObjectProperty" && ownerOf(f) === cls) {
-                    const o = f.parent.parent!;
-                    const named = kids(o, "properties").find((q) => keyName(q) === "key");
-                    if (ev(kid(named, "value")).some((x) => x.k === "str" && x.s === key))
-                        return [{ k: "fn", node: f }];
-                }
+            const m = compiledMethod(cls, key, 1);
+            if (m) return [{ k: "fn", node: m }];
         } else {
             const w = written(v, key);
             if (w.length) return w;
@@ -934,7 +1055,7 @@ export const makeResolver = (g: FlowGraph) => {
             for (const s of d.from)
                 if (s.type === "AssignmentExpression" || s.type === "UpdateExpression") out.push(...ev(s, e));
             const all = [...dflt, ...out];
-            return all.length ? all : frame && !got ? [NIL] : [unknown(d, e, got)];
+            return all.length ? all : frame && (got ?? []).every((v) => v.k === "nil") ? [NIL] : [unknown(d, e, got)];
         }
         if (slot?.steps.length && at) {
             const init =
@@ -953,7 +1074,10 @@ export const makeResolver = (g: FlowGraph) => {
                     slot.steps
                 )
             );
-        const assigned = evAll(d.from, e);
+        // What was taken from the initializer has the arguments of the call in it (`[url, opts] = this.prepare(p, o)`), the
+        // graph's edges from inside that function don't: only later assignments add to it.
+        const later = (x: FlowNode) => x.type === "AssignmentExpression" || x.type === "UpdateExpression";
+        const assigned = evAll(out.length ? d.from.filter(later) : d.from, e);
         // `let u;` / `u = null` first, a value later
         const sure = assigned.filter((v) => v.k !== "nil");
         out.push(...(sure.length ? sure : assigned));
@@ -1111,11 +1235,13 @@ export const makeResolver = (g: FlowGraph) => {
         }
         return out;
     };
-    const urlRecord = (href: string, node: FlowNode): Val => {
+    const urlRecord = (href: string, node: FlowNode, env?: Env): Val => {
+        reads(env);
         const [, origin = "", rest = ""] = /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*)?([\s\S]*)$/i.exec(href) ?? [];
         return {
             k: "rec",
             node,
+            env,
             props: new Map<string, Val[]>([
                 ["href", [str(href)]],
                 ["origin", [str(origin)]],
@@ -1124,7 +1250,8 @@ export const makeResolver = (g: FlowGraph) => {
             ]),
         };
     };
-    const withAppended = (url: Val & { k: "rec" }, e?: Env): string => {
+    const withAppended = (url: Val & { k: "rec" }): string => {
+        const e = url.env; // where it was made: the parameters are appended there
         const href = textOf(url);
         // u.searchParams.set(k, v)
         const qs: string[] = [];
@@ -1135,9 +1262,10 @@ export const makeResolver = (g: FlowGraph) => {
                     : undefined;
             const m = sp?.key === "object" ? sp.parent : undefined;
             const c = m?.key === "callee" && m.parent?.type === "CallExpression" ? m.parent : undefined;
-            if (c && /^(?:append|set)$/.test(keyName(m!) ?? "")) {
+            if (c && /^(?:append|set)$/.test(keyName(m!) ?? "") && runs(c, e) !== false) {
                 const [k, v] = kids(c, "arguments");
-                for (const name of texts(ev(k, e)).slice(0, 4)) qs.push(`${name}=${texts(ev(v, e))[0] ?? ""}`);
+                const names = texts(ev(k, e)).filter((x) => !x.startsWith(OPEN)); // `for (const [k, v] of ...)`
+                for (const name of names.slice(0, 4)) qs.push(`${name}=${texts(ev(v, e))[0] ?? ""}`);
             }
             if (m?.key === "left" || sp?.key === "left") continue;
         }
@@ -1156,7 +1284,8 @@ export const makeResolver = (g: FlowGraph) => {
                 const name = c.glob;
                 if (name === "URL") {
                     const bases = args[1] ? texts(ev(args[1], e)) : [""];
-                    for (const p of texts(ev(args[0], e))) for (const b of bases) out.push(urlRecord(joinUrl(p, b), n));
+                    for (const p of texts(ev(args[0], e)))
+                        for (const b of bases) out.push(urlRecord(joinUrl(p, b), n, e));
                 } else out.push({ k: "inst", glob: name, node: n, env: e });
             } else out.push(unknown(n, e));
         }
@@ -1261,7 +1390,7 @@ export const makeResolver = (g: FlowGraph) => {
         }
         if (recv.k === "inst" && recv.glob === "URLSearchParams" && key === "toString") return [searchString(recv, e)];
         if (recv.k === "rec" && recv.props.has("href") && /^(?:toString|toJSON)$/.test(key))
-            return [str(withAppended(recv, e))];
+            return [str(withAppended(recv))];
         if (recv.k === "str" || recv.k === "num") {
             const s = textOf(recv);
             const known = !s.includes(OPEN);
@@ -1347,7 +1476,10 @@ export const makeResolver = (g: FlowGraph) => {
         if (hooked) return hooked;
         // axios.create({baseURL}), ky.extend({prefixUrl}), ofetch.create({baseURL}): before following it into the library
         if (key === "create" || key === "extend") {
-            const cfg = args[0] ? ev(args[0], e) : [];
+            let cfg = args[0] ? ev(args[0], e) : [];
+            // `init(options) { this.http = axios.create(options) }`: what init() is called with
+            const by = key === "create" ? cfg.find((v) => v.k === "unk" && v.who) : undefined;
+            if (by?.k === "unk") cfg = [...cfg, ...asCalled(args[0], by.who!)];
             if (cfg.some((v) => CLIENT_KEYS.some((k) => prop(v, k).length))) {
                 const base = ev(kid(callee, "object"), e).flatMap((v) => (v.k === "client" ? v.config : []));
                 return [{ k: "client", config: base.length ? [{ k: "merge", layers: [base, cfg] }] : cfg }];
@@ -1545,7 +1677,7 @@ export const makeResolver = (g: FlowGraph) => {
                 if (n.operator !== "+=") return [unknown(n)];
                 const left = kid(n, "left")!;
                 const l =
-                    left.type === "Identifier" && !left.from.length
+                    left.type === "Identifier" && !left.from.length && !builtUp(left, e)
                         ? evAll(
                               n.from.filter((x) => x !== right && x !== left),
                               e
@@ -1590,10 +1722,12 @@ export const makeResolver = (g: FlowGraph) => {
                 const out: Val[] = [];
                 for (const o of os)
                     for (const k of ks) {
-                        if (o.k === "rec" && o.props.has("href") && k === "href") out.push(str(withAppended(o, e)));
+                        if (o.k === "rec" && o.props.has("href") && k === "href") out.push(str(withAppended(o)));
                         else out.push(...prop(o, k));
                     }
                 const sure = out.filter((v) => v.k !== "nil");
+                const global = sure.length || key === undefined ? [] : (injected().get(key) ?? []);
+                if (global.length) return evAll(global, e);
                 // the receiver may also be something unknown that has the key
                 if (!sure.length) return [unknown(n, e, os)];
                 for (const o of os) if (o.k === "inst" && o.who) need.add(o.who);
@@ -1603,12 +1737,15 @@ export const makeResolver = (g: FlowGraph) => {
                 return evalCall(n, e);
             case "Identifier": {
                 if (n.decl)
-                    return n.from.length
-                        ? evAll(
-                              n.from.map((f) => f),
-                              e
-                          )
-                        : ev(n.decl, e);
+                    return (
+                        builtUp(n, e) ??
+                        (n.from.length
+                            ? evAll(
+                                  n.from.map((f) => f),
+                                  e
+                              )
+                            : ev(n.decl, e))
+                    );
                 if (n.from.length || slotOf(n)?.root.parent) {
                     const isDecl =
                         n.key === "id" ||
@@ -1641,7 +1778,7 @@ export const makeResolver = (g: FlowGraph) => {
             v.k === "inst" && v.glob === "URLSearchParams"
                 ? textOf(searchString(v, e))
                 : v.k === "rec" && v.props.has("href")
-                  ? withAppended(v, e)
+                  ? withAppended(v)
                   : textOf(v)
         );
         return out.length ? [...new Set(out)] : [""];
@@ -1736,14 +1873,15 @@ export const makeResolver = (g: FlowGraph) => {
         visit(fn, 0);
 
         // stored as a property: `x.name(...)`
+        const at = seat(fn);
         const holder =
             fn.type === "ObjectMethod" || fn.type === "ClassMethod"
                 ? fn
-                : fn.parent && fn.key === "value" && /Property$/.test(fn.parent.type)
-                  ? fn.parent
+                : at.parent && at.key === "value" && /Property$/.test(at.parent.type)
+                  ? at.parent
                   : wrapped(fn);
         const assigned =
-            fn.parent?.type === "AssignmentExpression" && fn.key === "right" ? kid(fn.parent, "left") : undefined;
+            at.parent?.type === "AssignmentExpression" && at.key === "right" ? kid(at.parent, "left") : undefined;
         let name =
             holder && fn.kind !== "constructor"
                 ? keyName(holder)
@@ -1802,8 +1940,33 @@ export const makeResolver = (g: FlowGraph) => {
     const receiverOf = (call: FlowNode): Val[] => {
         const f = kid(call, "callee");
         if (call.type === "NewExpression") return evalNew(call).filter((v) => v.k === "inst");
-        if (f?.type !== "MemberExpression" || /^(?:call|apply|bind)$/.test(keyName(f) ?? "")) return [];
-        return ev(kid(f, "object")).filter((v) => v.k === "obj" || v.k === "cls" || (v.k === "inst" && !!v.cls));
+        if (f?.type !== "MemberExpression" || keyName(f) === "bind") return [];
+        const on = /^(?:call|apply)$/.test(keyName(f) ?? "") ? kids(call, "arguments")[0] : kid(f, "object");
+        return ev(on).filter((v) => v.k === "obj" || v.k === "cls" || (v.k === "inst" && !!v.cls));
+    };
+
+    const isCtor = (fn: FlowNode) => fn.kind === "constructor" || /^Class(?:Decl|Expr)/.test(fn.type);
+    const classAround = (n: FlowNode | undefined): FlowNode | undefined => {
+        for (let x = n; x; x = x.parent) if (/^Class(?:Decl|Expr)/.test(x.type)) return x;
+        return undefined;
+    };
+    const descends = (c: FlowNode, from: FlowNode, hops = 0): boolean =>
+        c === from || (hops < 8 && (subclasses().get(from) ?? []).some((s) => descends(c, s, hops + 1)));
+    /**
+     * Whether the constructor call `c` can have made the object that the methods calling each other in `via` run on:
+     * `super()` in one subclass doesn't make an instance of its sibling.
+     */
+    const sameLine = (c: FlowNode, via: FlowNode[]): boolean => {
+        const made =
+            c.type === "NewExpression"
+                ? ev(kid(c, "callee")).flatMap((v) => (v.k === "cls" ? [v.node] : []))
+                : [classAround(c)].flatMap((x) => x ?? []);
+        if (made.length !== 1) return true;
+        return via.every((v) => {
+            const on = kid(kid(v, "callee"), "object")?.type;
+            const cls = on === "ThisExpression" || on === "Super" ? classAround(v) : undefined;
+            return !cls || descends(made[0], cls) || descends(cls, made[0]);
+        });
     };
 
     /** The functions around `n` made inside `outer`, innermost first: who calls them tells which activation of `outer`. */
@@ -1811,7 +1974,8 @@ export const makeResolver = (g: FlowGraph) => {
         const out: FlowNode[] = [];
         for (let f = n && enclosingFn(n); f; f = enclosingFn(f)) {
             if (f === outer) return out;
-            out.push(f);
+            // a callback given to a call (`retry(async () => fetch(...))`) runs for the activation that gives it
+            if (f.key !== "arguments") out.push(f);
         }
         return [];
     };
@@ -1844,13 +2008,18 @@ export const makeResolver = (g: FlowGraph) => {
             const from = r.texts.flatMap((t) => [...t.matchAll(/\uE002(\d+)/g)].map((m) => owners[Number(m[1])]));
             let next: { fn: FlowNode; sites: CallSite[] } | undefined;
             if (ctx.via.length < depth && !enough())
-                for (const fn of new Set(
-                    [...from, ...need].flatMap((f) => [...between(ctx.via[ctx.via.length - 1] ?? site, f), f])
-                )) {
+                // constructors last: which one ran depends on the methods the other callers lead to
+                for (const fn of [
+                    ...new Set(
+                        [...from, ...need].flatMap((f) => [...between(ctx.via[ctx.via.length - 1] ?? site, f), f])
+                    ),
+                ].sort((a, b) => Number(isCtor(a)) - Number(isCtor(b)))) {
                     if (ctx.binds.has(fn)) continue;
                     binds = new Map();
                     ctxMemo = new Map();
-                    const sites = callersOf(fn).filter((s) => !ctx.via.includes(s.call));
+                    const sites = callersOf(fn).filter(
+                        (s) => !ctx.via.includes(s.call) && (!isCtor(fn) || sameLine(s.call, ctx.via))
+                    );
                     if (sites.length) {
                         next = { fn, sites };
                         break;
@@ -1904,6 +2073,21 @@ export const makeResolver = (g: FlowGraph) => {
             return a && (a.type === "SpreadElement" ? [unknown(a)] : ev(a));
         };
         return env(fn, arg, undefined, () => receiverOf(s.call));
+    };
+    /** What `n`, in `fn`, is for each caller of `fn` (a few), whatever the current context. */
+    const asCalled = (n: FlowNode, fn: FlowNode): Val[] => {
+        const saved = [binds, ctxMemo] as const;
+        const out = quiet(() =>
+            callersOf(fn)
+                .slice(0, 12)
+                .flatMap((s) => {
+                    [binds, ctxMemo] = [new Map(), new Map()];
+                    binds = new Map([[fn, bound(fn, s)]]);
+                    return ev(n);
+                })
+        );
+        [binds, ctxMemo] = saved;
+        return out;
     };
     /** `read` without its parameters deciding the context. */
     const quiet = <T>(read: () => T): T => {

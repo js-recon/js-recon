@@ -293,3 +293,107 @@ describe("taintwire client receivers", () => {
         ]);
     });
 });
+
+describe("taintwire client classes", () => {
+    it("keeps the method and body of each call of a client class with their URL", () => {
+        const calls = callsOf(`
+            class Base {
+                constructor(c) { this.root = c.url; this.onRequest = c.onRequest; }
+                prepare(p, o) {
+                    const n = { ...o, headers: mix(this.h, o?.headers) };
+                    if (n.json) { n.body = JSON.stringify(n.json); delete n.json; }
+                    const u = new URL(\`\${this.root}\${p}\`);
+                    if (n.params) for (const [k, v] of Object.entries(n.params)) u.searchParams.append(k, v);
+                    return [u, n];
+                }
+                async fetch(p, o) {
+                    const [u, r] = this.prepare(p, o); let i = r;
+                    this.onRequest && (i = await this.onRequest(u, r));
+                    return this.queue.fetch(u, i);
+                }
+                async *stream(o) {
+                    yield* retry(async () => {
+                        const [u, r] = this.prepare(o.path, { method: o.method || "GET", json: o.json });
+                        return this.queue.fetch(u, r);
+                    });
+                }
+            }
+            class Jobs extends Base {
+                count(q) { return this.fetch("/jobs/count", { method: "POST", json: { q } }); }
+                list() { return this.fetch("/jobs"); }
+                remove(id) { return this.fetch(\`/jobs/\${id}\`, { method: "DELETE" }); }
+                watch(id) { return this.stream({ path: \`/jobs/\${id}/events\`, method: "PUT", json: { id } }); }
+            }
+        `);
+        expect(
+            calls.map((c) => `${c.method} ${c.urls.map((u) => u.replace(/^\[.*?\]/, ""))} ${c.body}`).sort()
+        ).toEqual([
+            "DELETE /jobs/[var id] ",
+            "GET /jobs ",
+            'POST /jobs/count {"q":"[var q]"}',
+            'PUT /jobs/[var id]/events {"id":"[var id]"}',
+        ]);
+    });
+
+    it("follows a class and async methods compiled to ES5, put on every Vue component", () => {
+        const gen = (args: string, body: string) =>
+            `wrap(regeneratorRuntime.mark(function t(${args}) { return regeneratorRuntime.wrap(function (t) {
+                for (;;) switch (t.prev = t.next) { case 0: ${body} } }, t, this); }))`;
+        expect(
+            reqs(`
+            var is = function () { function t() {} return make(t, null, [{ key: "empty", value: function (t) { return !t } }]), t }();
+            var Api = function () {
+                function t() { this.o = {} } var l;
+                return make(t, [
+                    { key: "init", value: function (t) { this.http = axios.create(t) } },
+                    { key: "client", value: function (t) { return t && t.http ? t.http : this.http } },
+                    { key: "run", value: function (t) { return t() } },
+                    { key: "path", value: function (t, e) { var o = "".concat(t); return is.empty(e) || (o += "/".concat(e)), o } },
+                    { key: "post", value: (l = ${gen(
+                        "a, b, d, o",
+                        `var l = this.client(o), v = this.path(a, b); return t.next = 2, this.run(${gen("", "return l.post(v, d);")});`
+                    )}, function (t, e, n, o) { return l.apply(this, arguments) }) },
+                ]), t }();
+            var api = new Api();
+            var plugin = function (ctx, inject) { api.init({ baseURL: ctx.env.API }); inject("api", api) };
+            var page = { methods: { send() { this.$api.post("tickets", "create", this.m); this.$api.post("notes") } } };
+        `)
+        ).toEqual([
+            "POST [MemberExpression -> ctx.env.API]/notes",
+            "POST [MemberExpression -> ctx.env.API]/tickets/create",
+        ]);
+    });
+
+    it("finds requests of a config extended with Object.assign and handed on", () => {
+        expect(
+            reqs(`
+            const send = async (c, o) => { const { url, method, data } = o;
+                const r = Object.assign({ headers: {}, url: url.startsWith(c.at()) ? url : c.at() + url, method }, data && { data });
+                return c.options.client(c, r); };
+            const a = (c) => send(c, { url: "/me/emails", method: "GET" });
+            const b = (c, { id }) => send(c, { url: \`/me/emails/\${id}\`, method: "DELETE" });
+        `).map((x) => x.replace(/\[call:[^\]]*\]/, ""))
+        ).toEqual(expect.arrayContaining(["DELETE /me/emails/[var id]", "GET /me/emails"]));
+    });
+});
+
+describe("taintwire strings built with +=", () => {
+    it("reads them in order, with the parts the caller's arguments add", () => {
+        expect(
+            reqs(`
+            function url(a, b, q) { var o = "/x/" + a; if (b != null) o += "/" + b; if (q) o += "?q=" + q; return o }
+            axios.get(url("one")); axios.get(url("two", "sub"));
+            function page(id) { let u = "/items"; if (ok(id)) u += "/" + id; u += "/tail"; return fetch(u) }
+            page(k);
+            let v = "/early"; fetch(v); v += "/late"; fetch(v);
+        `)
+        ).toEqual([
+            "GET /early",
+            "GET /early/late",
+            "GET /items/[var k]/tail",
+            "GET /items/tail",
+            "GET /x/one",
+            "GET /x/two/sub",
+        ]);
+    });
+});

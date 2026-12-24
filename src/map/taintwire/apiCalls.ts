@@ -275,7 +275,8 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                 const config = args[optsAt] ? ev(args[optsAt]) : [];
                 return {
                     url: ev(args[0]),
-                    base: () => texts(propOf(config, "baseURL")),
+                    // plain fetch() has no such option: only one that is really there counts
+                    base: () => texts(propOf(config, "baseURL").filter((v) => v.k !== "unk" || v.call)),
                     opts: { config, methods: methodsOf(config, "GET") },
                 };
             },
@@ -331,7 +332,12 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     }
     for (const c of fetchCalls) fetchLike(c);
     // `this.fetch(url)` (Sapper's preload), `client.fetch(url)`: a method that isn't resolved
-    for (const c of r.callsNamed("fetch")) if (!fetchCalls.has(c) && !c.callees.length) fetchLike(c, 1, "likely");
+    // The app's own `fetch` methods come last: most calls of them are explained by the request inside.
+    const ownFetch = (c: FlowNode) => ev(kid(c, "callee")).some((v) => v.k === "fn");
+    const unresolved = r.callsNamed("fetch").filter((c) => !fetchCalls.has(c) && !c.callees.length);
+    const own = new Set(unresolved.filter(ownFetch));
+    for (const c of [...unresolved.filter((c) => !own.has(c)), ...own])
+        if (!explained.has(c)) fetchLike(c, 1, "likely");
 
     // Nuxt's compiled `useFetch(url, opts)` / `useLazyFetch`: the compiler appends a `"$<hash>"` key argument, and the
     // composable itself is an anonymous import by then.
@@ -514,9 +520,18 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     for (const o of g.ofType("ObjectExpression")) {
         if (!kids(o, "properties").some((p) => keyName(p) === "url")) continue;
         const strong = isConfig(o);
-        for (const x of r.reached(o)) {
+        const isAssign = (c?: FlowNode) => r.calleeName(c) === "assign" && c?.type === "CallExpression";
+        const uses = [...r.reached(o)];
+        for (const x of uses) {
+            // `Object.assign({url, method}, more)` is the config with more in it
+            if (x.key === "arguments" && isAssign(x.parent)) {
+                if (x.idx === 0) uses.push(...[...r.reached(x.parent!)].filter((y) => !uses.includes(y)));
+                continue;
+            }
             const c =
-                x.key === "arguments" && x.idx === 0 && /^(?:Call|New)Expression$/.test(x.parent?.type ?? "")
+                x.key === "arguments" &&
+                (x.idx === 0 || (x.idx === 1 && strong)) &&
+                /^(?:Call|New)Expression$/.test(x.parent?.type ?? "")
                     ? x.parent!
                     : undefined;
             if (!c || done.has(c) || explained.has(c)) continue;
