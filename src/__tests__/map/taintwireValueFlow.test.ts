@@ -722,6 +722,18 @@ describe("taintwire request hosts and ids", () => {
         ).toContain("GET https://h.[MemberExpression -> x.y].com/events");
     });
 
+    it("applies one of two writes to a URL that exclude each other", () => {
+        expect(
+            reqs(`
+            const hub = (b) => { const o = new URL(b); return o.pathname.endsWith("/") ? (o.pathname += "negotiate") : (o.pathname += "/negotiate"), o.toString(); }; fetch(hub(c.url), { method: "POST" });
+            const send = (e) => { let t = new URL(e); return "" === t.pathname || "/" === t.pathname ? (t.pathname = "/api/send") : (t.pathname = t.pathname + "/api/send"), t.href; }; fetch(send(c.end)); fetch(send("https://h.example/"));`)
+        ).toEqual([
+            "GET [MemberExpression -> c.end][MemberExpression -> c.end.pathname]/api/send",
+            "GET https://h.example/api/send",
+            "POST [MemberExpression -> c.url][MemberExpression -> c.url.pathname]/negotiate",
+        ]);
+    });
+
     it("follows a loop that joins URL parts from rest parameters", () => {
         expect(
             reqs(`
