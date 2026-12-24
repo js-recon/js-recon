@@ -557,10 +557,23 @@ export const makeResolver = (g: FlowGraph) => {
             const rs = returnsOf(f.node);
             // `if (o.body !== undefined) return JSON.stringify(o.body)`: nothing without a body
             const ran = rs.filter((r) => runs(r, inner) !== false);
-            return rs.length && !ran.length ? [NOTHING] : uniqBy(ran.flatMap((r) => ev(r, inner)));
+            if (rs.length && !ran.length) return [NOTHING];
+            const vs = uniqBy(ran.flatMap((r) => ev(r, inner)));
+            // `const old = cache.get(x); if (old) return old; ... cache.set(x, made); return made;`
+            const made = vs.length > 1 ? vs.filter((v) => !(v.k === "unk" && v.call && cached(v.call, inner))) : vs;
+            return made.some((v) => v.k !== "unk" && v.k !== "nil") ? made : vs;
         } finally {
             applying.set(f.node, running);
         }
+    };
+    /** Whether `call` looks something up in a Map or WeakMap: `cache.get(x)`. */
+    const cached = (call: FlowNode, e?: Env): boolean => {
+        const f = kid(call, "callee");
+        return (
+            f?.type === "MemberExpression" &&
+            keyName(f) === "get" &&
+            ev(kid(f, "object"), e).some((v) => v.k === "inst" && /^(?:Weak)?Map$/.test(v.glob ?? ""))
+        );
     };
     const applying = new Map<FlowNode, number[]>(); // function -> stack depths of its running activations
     const argsOf = (call: FlowNode, e?: Env): Env["arg"] => {

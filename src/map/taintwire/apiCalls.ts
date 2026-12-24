@@ -271,6 +271,18 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         if (found) done.add(n);
         return found;
     };
+    const defaults = r
+        .writesOf("baseURL")
+        .filter((w) => w.obj.type === "MemberExpression" && keyName(w.obj) === "defaults");
+    const defaultBase = defaults.length === 1 ? texts(ev(defaults[0].rhs)) : [];
+    const baseOf = (recv: Val[]): string[] => {
+        const own = recv.flatMap((v) =>
+            v.k === "client" ? texts(propOf(v.config, "baseURL", "baseUrl", "prefixUrl")) : []
+        );
+        const absolute = own.filter((b) => /^(?:https?:)?\/\//i.test(b)); // `env.API || "https://api"`
+        const set = absolute.length ? absolute : own.filter(Boolean);
+        return set.length ? set : own.length ? own : defaultBase;
+    };
     // ---- fetch -----------------------------------------------------------------------------------------------------
     const isFetch = (v: Val) => v.k === "unk" && (v.glob === "fetch" || v.glob === "$fetch");
     const fetchLike = (c: FlowNode, optsAt = 1, sure: "known" | "likely" = "known") => {
@@ -285,7 +297,11 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                 return {
                     url: ev(args[0]),
                     // plain fetch() has no such option: only one that is really there counts
-                    base: () => texts(propOf(config, "baseURL").filter((v) => v.k !== "unk" || v.call)),
+                    base: () => {
+                        const own = texts(propOf(config, "baseURL").filter((v) => v.k !== "unk" || v.call));
+                        const client = own.length ? [] : ev(kid(c, "callee")).filter((v) => v.k === "client");
+                        return client.length ? baseOf(client) : own;
+                    },
                     opts: { config, methods: methodsOf(config, "GET") },
                 };
             },
@@ -299,7 +315,8 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         // the host global, `window.fetch`, or `{fetch: f}` handed in by a framework (SvelteKit's load({fetch}))
         let from: FlowNode | undefined;
         if (id.key === "property" && id.parent!.type === "MemberExpression" && !id.parent!.computed) {
-            if (ev(id.parent!).some(isFetch)) from = id.parent;
+            // Nuxt: `globalThis.$fetch = ofetch.create({baseURL})`
+            if (ev(id.parent!).some((v) => isFetch(v) || (id.name === "$fetch" && v.k === "client"))) from = id.parent;
         } else if (id.key === "key" && id.parent?.type === "ObjectProperty") {
             if (id.parent.parent?.type === "ObjectPattern") {
                 const v = kid(id.parent, "value");
@@ -413,18 +430,6 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
 
     // ---- HTTP clients ----------------------------------------------------------------------------------------------
     // `axios.defaults.baseURL = x`, when the app sets only one
-    const defaults = r
-        .writesOf("baseURL")
-        .filter((w) => w.obj.type === "MemberExpression" && keyName(w.obj) === "defaults");
-    const defaultBase = defaults.length === 1 ? texts(ev(defaults[0].rhs)) : [];
-    const baseOf = (recv: Val[]): string[] => {
-        const own = recv.flatMap((v) =>
-            v.k === "client" ? texts(propOf(v.config, "baseURL", "baseUrl", "prefixUrl")) : []
-        );
-        const absolute = own.filter((b) => /^(?:https?:)?\/\//i.test(b)); // `env.API || "https://api"`
-        const set = absolute.length ? absolute : own.filter(Boolean);
-        return set.length ? set : own.length ? own : defaultBase;
-    };
     /** A Map, cache, Headers, URLSearchParams...: something with `.has()`/`.set()`, or a host object that isn't a client. */
     const isCollection = (obj: FlowNode, recv: Val[]): boolean => {
         if (recv.some((v) => v.k === "inst" && v.glob && !/axios|http/i.test(v.glob))) return true;

@@ -599,6 +599,24 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /b", "GET /d", "POST /c", "PUT /a"]);
     });
 
+    it("follows a client stored as the global $fetch, with its base", () => {
+        expect(
+            reqs(`
+            function make(g) { let run = async function (u, o) { return (await g.fetch(u, o))._data; }; return (run.create = (d) => make({ ...g, defaults: d })), run; }
+            var client = make({ fetch: globalThis.fetch }); globalThis.$fetch || (globalThis.$fetch = client.create({ baseURL: "/base" }));
+            var send = globalThis.$fetch; function use(u, r) { return start(() => { let f = r.$fetch || send; return f(u, r); }); }
+            use("/a", {}); use("/b", { method: "PUT" });`)
+        ).toEqual(["GET /base/a", "PUT /base/b"]);
+    });
+
+    it("takes a proxied object for what it proxies, whatever a cache holds", () => {
+        expect(
+            reqs(`
+            var known = new WeakMap(); function reactive(e) { if (!isObject(e)) return e; let a = known.get(e); if (a) return a; let s = new Proxy(e, handlers); return known.set(e, s), s; }
+            function go(u, r) { let opts = reactive({ ...r, cache: 1 }); return fetch(u, { signal, ...opts }); } go("/a", { method: "PUT" }); go("/b", {});`)
+        ).toEqual(["GET /b", "PUT /a"]);
+    });
+
     it("reads .value of a computed ref through its getter", () => {
         expect(
             reqs(`
