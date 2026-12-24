@@ -589,7 +589,10 @@ export const makeResolver = (g: FlowGraph) => {
         // `const o = {...opts}; if (o.json) ...`: only what `o` starts with
         if (n.type === "ObjectExpression") return [{ k: "obj", node: n, env: e }];
         if (n.type === "ConditionalExpression") {
+            if (choosing > 3) return undefined; // the test can depend on the value itself
+            choosing++;
             const t = holds(kid(n, "test"), e);
+            choosing--;
             return t === undefined ? undefined : passed(kid(n, t ? "consequent" : "alternate"), e, depth + 1);
         }
         if (n.type !== "Identifier" || !n.decl) return undefined;
@@ -626,6 +629,7 @@ export const makeResolver = (g: FlowGraph) => {
     const agree = (bs: (boolean | undefined)[]): boolean | undefined =>
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
     let asks = 0; // predicates being followed
+    let choosing = 0; // conditional values being decided
     /** Whether a test holds, when what the caller passed decides it: `body ? "POST" : "GET"`, `if (opts.body) ...`. */
     const holds = (t: FlowNode | undefined, e?: Env): boolean | undefined => {
         if (!t) return undefined;

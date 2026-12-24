@@ -466,6 +466,13 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(want);
     });
 
+    it("copes with a condition on a value that depends on the condition", () => {
+        const got = reqs(
+            `function f(a) { var b = c ? a : "/x", c = b ? a : "/y"; if (c) fetch("/api" + b); } f("/z");`
+        );
+        expect(got.length).toBeGreaterThan(0);
+    });
+
     it("lets the callers of a function that hands its parameter on decide a condition", () => {
         expect(
             reqs(`const call = (path, opts) => fetch("/api" + path, { method: opts?.body ? "POST" : "GET" });
