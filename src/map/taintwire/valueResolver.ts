@@ -79,7 +79,9 @@ const STEPS_PER_VALUE = 10_000;
 // Work per request: past the first limit contexts aren't split further, past the second the rest are left out.
 const STEPS_PER_REQUEST = 600_000;
 const MAX_CONTEXTS = 3000;
-const MAX_CALLERS = 8; // calls a context follows back from the request
+// Calls a context follows back from the request, and how many while that takes little work.
+const MAX_CALLERS = 5;
+const MAX_CALLERS_CHEAP = 8;
 
 // Array methods whose callback gets the receiver's elements.
 const ELEMENT_CB = /^(?:forEach|map|filter|flatMap|find|findIndex|findLast|findLastIndex|some|every)$/;
@@ -602,6 +604,9 @@ export const makeResolver = (g: FlowGraph) => {
     /** The parameter `n` reads (`arguments[1]` too), what the caller passed for it, [NIL] when nothing. */
     const passed = (n: FlowNode | undefined, e?: Env, depth = 0): Val[] | undefined => {
         if (!n || depth > 6) return undefined;
+        // conditions on properties written under conditions multiply: this counts as work too
+        total++;
+        if (++steps > STEPS_PER_VALUE) return undefined;
         const walk = (vs: Val[] | undefined, steps: string[]): Val[] | undefined => {
             for (const s of steps) {
                 const next = vs?.map((v) => propOrNil(v, s));
@@ -2335,7 +2340,7 @@ export const makeResolver = (g: FlowGraph) => {
     const perContext = <T>(
         use: () => { value: T; texts: string[] } | undefined,
         take: (r: T, via: FlowNode[]) => void,
-        depth = MAX_CALLERS,
+        depth?: number,
         site?: FlowNode
     ): void => {
         type Given = NonNullable<CallSite["given"]>;
@@ -2349,6 +2354,7 @@ export const makeResolver = (g: FlowGraph) => {
         let tried = 0;
         const idle: { value: T; ctx: Ctx }[] = []; // contexts in which `if (id) return fetch(...)` isn't reached
         const reachedBy = new Set<FlowNode | undefined>(); // calls (and the site) that ran in some context
+        const cheap = () => tried < MAX_CONTEXTS / 15 && total - start < STEPS_PER_REQUEST / 15;
         const enough = () => tried >= MAX_CONTEXTS || total - start >= STEPS_PER_REQUEST;
         while (todo.length && total - start < 2 * STEPS_PER_REQUEST) {
             const ctx = todo.shift()!;
@@ -2360,7 +2366,7 @@ export const makeResolver = (g: FlowGraph) => {
             // only a function whose caller would change the result: its values are in it, or picked between others
             const from = r.texts.flatMap((t) => [...t.matchAll(/\uE002(\d+)/g)].map((m) => owners[Number(m[1])]));
             let next: { fn: FlowNode; sites: CallSite[] } | undefined;
-            if (ctx.via.length < depth && !enough())
+            if (ctx.via.length < (depth ?? (cheap() ? MAX_CALLERS_CHEAP : MAX_CALLERS)) && !enough())
                 // constructors last: which one ran depends on the methods the other callers lead to
                 for (const fn of [
                     ...new Set(
