@@ -1468,7 +1468,8 @@ export const makeResolver = (g: FlowGraph) => {
 
     // ---- calls -----------------------------------------------------------------------------------------------------
     const joinUrl = (path: string, base: string): string => {
-        if (/^(?:[a-z][\w+.-]*:)?\/\//i.test(path) || !base) return path;
+        if (/^(?:(?:[a-z][\w+.-]*:)?\/\/|\uE000[^\uE001\uE002]*\.origin(?:\uE002\d+)?\uE001)/i.test(path) || !base)
+            return path;
         const origin = /^((?:[a-z][\w+.-]*:)?\/\/[^/]*|\uE000[^\uE001]*\uE001)/i.exec(base)?.[0] ?? "";
         if (path.startsWith("/")) return origin + path;
         // may be absolute itself, more likely so with the page as its base
@@ -1507,11 +1508,20 @@ export const makeResolver = (g: FlowGraph) => {
         }
         return out;
     };
+    /** The path before the query. An unknown `u.search` or `u.hash` has no `?` or `#` to see, but is never path. */
+    const pathOf = (rest: string): string =>
+        rest.replace(/(?:[?#]|\uE000[^\uE001\uE002]*\.(?:search|hash)(?:\uE002\d+)?\uE001)[^]*$/, "");
+    /** The origin of a URL and what follows. An unknown base before a path stands where the origin would. */
+    const splitUrl = (href: string): [string, string] => {
+        const [, whole, label, owner = ""] = /^(\uE000([^\uE001\uE002]*)(\uE002\d+)?\uE001)$/.exec(href) ?? [];
+        if (whole) return [whole, `\uE000${label}.pathname${owner}\uE001`]; // all of it is unknown
+        const [, origin = "", rest = ""] =
+            /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001(?=[/\uE000]))?([\s\S]*)$/i.exec(href) ?? [];
+        return [origin, rest];
+    };
     const urlRecord = (href: string, node: FlowNode, env?: Env): Val => {
         reads(env);
-        // an unknown base before a path stands where the origin would
-        const [, origin = "", rest = ""] =
-            /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001(?=\/))?([\s\S]*)$/i.exec(href) ?? [];
+        const [origin, rest] = splitUrl(href);
         return {
             k: "rec",
             node,
@@ -1519,7 +1529,7 @@ export const makeResolver = (g: FlowGraph) => {
             props: new Map<string, Val[]>([
                 ["href", [str(href)]],
                 ["origin", [str(origin)]],
-                ["pathname", [str(rest.replace(/[?#][\s\S]*$/, ""))]],
+                ["pathname", [str(pathOf(rest))]],
                 ["search", [str(/\?[^#]*/.exec(rest)?.[0] ?? "")]],
                 ["hash", [str(/#[^]*/.exec(rest)?.[0] ?? "")]],
             ]),
@@ -1534,7 +1544,10 @@ export const makeResolver = (g: FlowGraph) => {
             for (const x of uses) {
                 const w = x.key === "object" && keyName(x.parent!) === part ? x.parent! : undefined;
                 const a = w?.key === "left" && w.parent?.operator === "=" ? w.parent : undefined;
-                const to = a && runs(a, e) !== false ? texts(ev(kid(a, "right"), e))[0] : undefined;
+                const tos = a && runs(a, e) !== false ? texts(ev(kid(a, "right"), e)) : [];
+                // `u = new URL(r); u.pathname = r.pathname + ".json"`: of all that `r` can be, the one this URL is
+                const old = pathOf(splitUrl(href)[1]);
+                const to = tos.find((t) => old.length > 1 && t.includes(old.replace(/\/$/, ""))) ?? tos[0];
                 if (to === undefined) continue;
                 const [, base, path, query] =
                     /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001)?([^?#]*)(\?[^#]*)?/i.exec(href)!;

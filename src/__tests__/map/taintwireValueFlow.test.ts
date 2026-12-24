@@ -693,6 +693,29 @@ describe("taintwire request hosts and ids", () => {
         ]);
     });
 
+    it("keeps the origin and the query of an unknown URL out of its path", () => {
+        expect(
+            reqs(`
+            function load(r) { const n = new URL(r); n.pathname = r.pathname.replace(/\\/$/, "") + "/data.json"; return fetch(n.href); }
+            load(new URL(location.href)); load(new URL(p.origin + fix(p.pathname) + p.search + p.hash));
+            load(new URL(new URL(p.origin + "/a").href, document.baseURI));`)
+        ).toEqual([
+            "GET [MemberExpression -> location.href][MemberExpression -> location.href.pathname]/data.json",
+            "GET [MemberExpression -> p.origin]/a/data.json",
+            "GET [MemberExpression -> p.origin][call:fix()]/data.json",
+        ]);
+    });
+
+    it("doesn't take maps held in a field or the browser's Cache for HTTP clients", () => {
+        expect(
+            reqs(`
+            function add(n, k, v) { n.tagMap.set(k, v); } function stop(e, x) { var t = e.tagMap.get("/" + x.path + "/$default"); e.provider.stop(t); }
+            async function warm(r) { const c = await caches.open("start"); await c.put("/", r); }
+            function user(e, id) { return e.http.get("/users/" + id); }
+            add(w.a, "x", 1); stop(w.a, w.q); warm(w.r); user(w.z, 2).then(show);`)
+        ).toEqual(["GET /users/2"]);
+    });
+
     it("follows a client stored as the global $fetch, with its base", () => {
         expect(
             reqs(`

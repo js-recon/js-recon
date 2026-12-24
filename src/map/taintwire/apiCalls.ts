@@ -459,13 +459,23 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     /** A Map, cache, Headers, URLSearchParams...: something with `.has()`/`.set()`, or a host object that isn't a client. */
     const isCollection = (obj: FlowNode, recv: Val[]): boolean => {
         if (recv.some((v) => v.k === "inst" && v.glob && !/axios|http/i.test(v.glob))) return true;
+        // `const c = await caches.open("v1"); c.put("/", res)` stores a response
+        if (
+            recv.some(
+                (v) =>
+                    v.k === "unk" && v.call && /^(?:(?:window|self|globalThis)\.)?caches\.open\b/.test(g.code(v.call))
+            )
+        )
+            return true;
         const root = (x: FlowNode): FlowNode => (x.type === "MemberExpression" ? root(kid(x, "object")!) : x);
         const at = root(obj);
         const same = (x: FlowNode) =>
             x.type === obj.type &&
             x.file === obj.file &&
-            root(x).decl === at.decl &&
-            (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj));
+            (obj.type === "MemberExpression" && (keyName(obj)?.length ?? 0) > 3
+                ? keyName(x) === keyName(obj) // `a.tagMap.get(k)` here, `b.tagMap.set(k, v)` in another function
+                : root(x).decl === at.decl &&
+                  (obj.type === "Identifier" ? x.name === obj.name : g.code(x) === g.code(obj)));
         return ["has", "set", "clear", "keys", "entries", "getAll", "append", "removeAll", "peek"].some((k) =>
             r.callsNamed(k).some((d) => same(kid(kid(d, "callee"), "object")!))
         );
