@@ -5,6 +5,7 @@ import replacePlaceholders, { splitServer } from "./replaceUrlPlaceholders.js";
 
 export interface Schema {
     type: string;
+    description?: string;
     example?: any;
     nullable?: boolean;
     items?: Schema | Record<string, never>;
@@ -130,7 +131,22 @@ export const getOpenApiType = (value: any): string => {
 
 const isPlaceholder = (value: any): boolean => typeof value === "string" && /^(?:\[[^\][]+\]|\{[^{}]+\})$/.test(value);
 
+/** The type a conversion in the code gives a value that wasn't resolved: `Number(x)`, `parseInt(x, 10)`, `Boolean(x)`. */
+const convertedType = (value: any): string | undefined => {
+    const by = isPlaceholder(value) ? /^\[call:(?:\w+\.)?(\w+)\(\)\]$/.exec(value)?.[1] : undefined;
+    return /^(?:Number|parseFloat)$/.test(by ?? "")
+        ? "number"
+        : by === "parseInt"
+          ? "integer"
+          : by === "Boolean"
+            ? "boolean"
+            : undefined;
+};
+
 const schemaOf = (value: any, depth = 0): Schema => {
+    const converted = convertedType(value);
+    if (converted)
+        return { type: converted, description: `Not resolved from the code: ${value}`, "x-unresolved": true };
     const schema: Schema = { type: getOpenApiType(value) };
     // OpenAPI requires `items`; `{}` means any
     if (schema.type === "array")
@@ -278,6 +294,7 @@ export const generateOpenapiV3Spec = (items: OpenapiOutputItem[], _chunks: Chunk
                 "200": {
                     description: "Successful response. The actual response will vary.",
                 },
+                default: { description: "Any other response. Responses can't be known from the client's code." },
             },
             tags: item.collectionFolder
                 ? [item.collectionFolder]

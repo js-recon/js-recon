@@ -171,6 +171,19 @@ describe("generateOpenapiV3Spec", () => {
         expect(op("[var m]", '{"q":"x"}')).toEqual([true, false]);
     });
 
+    it("types a value that wasn't resolved by the conversion that made it", () => {
+        const body = '{"qty":"[call:Number()]","page":"[call:parseInt()]","on":"[call:Boolean()]","code":"[var x]"}';
+        const op = generateOpenapiV3Spec([makeItem({ path: "/a", method: "POST", body })], {}).paths["/a"]["post"];
+        const fields = op.requestBody!.content["application/json"].schema.properties!;
+        expect(Object.values(fields).map((f) => f.type)).toEqual(["number", "integer", "boolean", "string"]);
+        expect(fields.qty).toEqual({
+            type: "number",
+            description: "Not resolved from the code: [call:Number()]",
+            "x-unresolved": true,
+        });
+        expect(Object.keys(op.responses)).toEqual(["200", "default"]);
+    });
+
     it("includes tags when collectionFolder is set on item", () => {
         const items = [
             { ...makeItem({ path: "/graphql", method: "POST" }), collectionFolder: "GraphQL" } as OpenapiOutputItem,
