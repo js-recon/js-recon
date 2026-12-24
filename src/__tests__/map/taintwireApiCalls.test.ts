@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { resolveApiCalls, ApiCall, linkedGraph } from "../../map/taintwire/apiCalls.js";
+import { resolveApiCalls, ApiCall, inParts, linkedGraphs } from "../../map/taintwire/apiCalls.js";
 import { FlowGraph } from "../../map/taintwire/flowGraph.js";
 import { moduleSpans, resolveServerActions } from "../../map/taintwire/next_js/index.js";
 import { Chunks } from "../../utility/interfaces.js";
@@ -166,7 +166,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
                 path.join(dir, "b.js"),
                 `(self.webpackChunk=self.webpackChunk||[]).push([[2],{20:(e,t,n)=>{var r=n(10);r.go("/api/linked")}}]);`
             );
-            const calls = resolveApiCalls(linkedGraph(dir, ["a.js", "b.js"]));
+            const calls = [...linkedGraphs(dir, ["a.js", "b.js"])].flatMap(resolveApiCalls);
             expect(urlsOf(calls, "fetch")).toEqual(["/api/linked"]);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -296,7 +296,7 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
                 path.join(dir, "_nuxt/page.js"),
                 'import{u as oe}from"./wrap.js";oe("/api/items",{key:"k"});'
             );
-            const calls = resolveApiCalls(linkedGraph(dir, ["_nuxt/wrap.js", "_nuxt/page.js"]));
+            const calls = [...linkedGraphs(dir, ["_nuxt/wrap.js", "_nuxt/page.js"])].flatMap(resolveApiCalls);
             expect(urlsOf(calls, "fetch")).toEqual(["/api/items"]);
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -306,4 +306,11 @@ describe("taintwire resolveApiCalls", { timeout: 30000 }, () => {
     it("returns [] for code with none of the sinks", () => {
         expect(resolve("const a = 1 + 2;")).toEqual([]);
     });
+});
+
+it("splits code that's too big for one graph, a file at least each", () => {
+    const f = (size: number) => ({ size });
+    expect(inParts([f(4), f(5), f(2), f(20), f(1)], 10)).toEqual([[f(4), f(5)], [f(2)], [f(20)], [f(1)]]);
+    expect(inParts([f(4), f(5)], 10)).toHaveLength(1);
+    expect(inParts([], 10)).toEqual([]);
 });

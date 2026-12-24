@@ -5,7 +5,7 @@ import * as globals from "../../../utility/globals.js";
 import { Chunk, Chunks } from "../../../utility/interfaces.js";
 import { isNextJsFrameworkChunk } from "../../babel-legacy/next_js/resolveFetch.js";
 import { buildImportedBy, routeForChunk } from "../../babel-legacy/next_js/resolveServerActions.js";
-import { ApiCall, emitApiCalls, linkedGraph, resolveApiCalls } from "../apiCalls.js";
+import { ApiCall, emitApiCalls, linkedGraphs, resolveApiCalls } from "../apiCalls.js";
 import { FlowGraph, FlowNode, kids } from "../flowGraph.js";
 import { asText, makeResolver, textOf } from "../valueResolver.js";
 
@@ -123,13 +123,16 @@ const taintwire_next = async (chunks: Chunks, directory: string): Promise<void> 
         const chunk = moduleAt(spans, at.file, at.offset);
         return !chunk || isNextJsFrameworkChunk(chunk.code) ? undefined : chunk.id;
     };
-    const graph = linkedGraph(directory, files);
-    for (const call of resolveApiCalls(graph)) {
-        const mod = moduleOf(call);
-        if (mod === undefined) dropped++;
-        else calls.push({ ...call, file: mod });
+    const found: ServerAction[] = [];
+    for (const graph of linkedGraphs(directory, files)) {
+        for (const call of resolveApiCalls(graph)) {
+            const mod = moduleOf(call);
+            if (mod === undefined) dropped++;
+            else calls.push({ ...call, file: mod });
+        }
+        found.push(...resolveServerActions(graph));
     }
-    for (const action of resolveServerActions(graph)) {
+    for (const action of found) {
         const mod = moduleOf(action);
         if (mod === undefined) {
             dropped++;

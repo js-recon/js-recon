@@ -1,5 +1,6 @@
 import fs from "fs";
 import os from "os";
+import v8 from "v8";
 import path from "path";
 import * as taintwire from "@js-recon/taintwire";
 import { printMsg, MSG } from "../../utility/printMsg.js";
@@ -715,15 +716,44 @@ export const withLinkedUnits = async (
     }
 };
 
-/** Links the files `names`, relative to `directory`, into one in-memory graph (see withLinkedUnits for why one). */
-export const linkedGraph = (directory: string, names: string[]): FlowGraph =>
-    FlowGraph.build(
-        names
-            .map((f) => path.join(directory, f))
-            .map((file, i) => ({ file, filename: names[i], size: fs.statSync(file).size }))
-            .filter((u) => !tooBigForGraph(u.filename, u.size))
-            .map((u) => ({ filename: u.filename, code: fs.readFileSync(u.file, "utf-8") }))
-    );
+// Heap a graph takes per byte of code at its peak, measured on bundles of 20-43 MB.
+const HEAP_PER_BYTE = 230;
+
+/** `sized` in as few groups as keep each under `max` bytes, in order; a bigger file is a group of its own. */
+export const inParts = <T extends { size: number }>(sized: T[], max: number): T[][] => {
+    const parts: T[][] = [];
+    let room = 0;
+    for (const u of sized) {
+        if (!parts.length || u.size > room) {
+            parts.push([]);
+            room = max;
+        }
+        parts[parts.length - 1].push(u);
+        room -= u.size;
+    }
+    return parts;
+};
+
+/**
+ * Links the files `names`, relative to `directory`, into one in-memory graph (see withLinkedUnits for why one), or into
+ * several, one at a time, when one wouldn't fit in the heap.
+ * shortcut: files are split in listing order, so a wrapper and its callers can end up apart; split along the bundler's
+ * module links when apps this big need the same recall.
+ */
+export function* linkedGraphs(directory: string, names: string[]): Generator<FlowGraph> {
+    const sized = names
+        .map((filename) => ({ filename, file: path.join(directory, filename) }))
+        .map((u) => ({ ...u, size: fs.statSync(u.file).size }))
+        .filter((u) => !tooBigForGraph(u.filename, u.size));
+    const parts = inParts(sized, v8.getHeapStatistics().heap_size_limit / HEAP_PER_BYTE);
+    if (parts.length > 1)
+        printMsg(
+            MSG.Warn,
+            `[!] Too much code for one graph in this heap: analyzing it in ${parts.length} parts. Requests made through a function in another part may be incomplete; more memory (NODE_OPTIONS=--max-old-space-size=<MB>) avoids it`
+        );
+    for (const part of parts)
+        yield FlowGraph.build(part.map((u) => ({ filename: u.filename, code: fs.readFileSync(u.file, "utf-8") })));
+}
 
 /**
  * taintwire counterpart of the legacy directory-scan resolvers (vue_resolveFetch, vue_resolveXhr,
@@ -742,7 +772,8 @@ const taintwire_resolveApiCalls = async (directory: string, frameworkName: strin
         return;
     }
 
-    const calls = resolveApiCalls(linkedGraph(directory, files));
+    const calls: ApiCall[] = [];
+    for (const graph of linkedGraphs(directory, files)) calls.push(...resolveApiCalls(graph));
 
     const emitted = emitApiCalls(calls, (call) => {
         const functionFile = path.join(directory, call.file);
