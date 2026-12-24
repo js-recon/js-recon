@@ -846,7 +846,7 @@ export const makeResolver = (g: FlowGraph) => {
         return arg?.type === "Identifier" && arg.decl ? arg : undefined;
     };
     /** What the arms of `a ? b : c` that can run give. */
-    const arms = (n: FlowNode, e?: Env, t = holds(kid(n, "test"), e)): Val[] => [
+    const arms = (n: FlowNode, t: boolean | undefined, e?: Env): Val[] => [
         ...(t === false ? [] : ev(kid(n, "consequent"), e)),
         ...(t === true ? [] : ev(kid(n, "alternate"), e)),
     ];
@@ -857,7 +857,11 @@ export const makeResolver = (g: FlowGraph) => {
         const vs = ev(x, e);
         if (vs.length < 2 || vs.length > 8 || !vs.some((v) => v.k === "str")) return undefined;
         const one = (v: Val) =>
-            assuming(assumed, () => arms(n, e), new Map(following).set(x.decl!, { vs: [v], loop: n, e }));
+            assuming(
+                assumed,
+                () => arms(n, holds(kid(n, "test"), e), e),
+                new Map(following).set(x.decl!, { vs: [v], loop: n, e })
+            );
         return uniqBy(vs.flatMap(one));
     };
     const decide = (t: FlowNode, e?: Env): boolean | undefined => {
@@ -2228,7 +2232,7 @@ export const makeResolver = (g: FlowGraph) => {
             }
             case "ConditionalExpression": {
                 const t = holds(kid(n, "test"), e);
-                return (t === undefined ? byText(n, e) : undefined) ?? arms(n, e, t);
+                return (t === undefined ? byText(n, e) : undefined) ?? arms(n, t, e);
             }
             case "LogicalExpression": {
                 // `opts.name || "x"` of options that are known not to have a name
