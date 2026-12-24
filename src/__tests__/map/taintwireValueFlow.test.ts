@@ -397,3 +397,41 @@ describe("taintwire strings built with +=", () => {
         ]);
     });
 });
+
+describe("taintwire request hosts and ids", () => {
+    it("reads a host built from parts, with or without the page's protocol", () => {
+        expect(
+            reqs(`
+            const host = () => "in.".concat(location.hostname.split(".")[1], ".com");
+            const send = (m, u) => { const x = new XMLHttpRequest(); x.open(m, "".concat(location.protocol).concat(u)); };
+            fetch("//" + host() + "/log/" + e.name);
+            send("POST", "https://a.example.com/t"); send("GET", "//b.example.com/u");
+        `).map((x) => x.replace(/\[[^\]]*\]/g, "{}"))
+        ).toEqual(["GET //b.example.com/u", "GET //in.{}.com/log/{}", "POST https://a.example.com/t"]);
+    });
+
+    it("takes the ids of sample data for a parameter", () => {
+        expect(
+            reqs(`const notes = [{ id: 1 }, { id: 2 }]; const ORG = 7;
+                notes.map((n) => fetch(\`/notes/\${n.id}/pin\`)); fetch(\`/orgs/\${ORG}\`);`)
+        ).toEqual(["GET /notes/[MemberExpression -> n.id]/pin", "GET /orgs/7"]);
+    });
+
+    it("finds the preload requests of Sapper pages", () => {
+        expect(reqs("async function preload({ params: p }) { return this.fetch(`blog/${p.slug}.json`); }")).toEqual([
+            "GET blog/[MemberExpression -> p.slug].json",
+        ]);
+    });
+});
+
+it("stays fast on objects merged from merged objects", () => {
+    const steps = Array.from(
+        { length: 11 },
+        (_, i) => `const s${i + 1} = Object.assign({}, s${i}, s${i}, s${i}, s${i}, s${i});`
+    );
+    const start = Date.now();
+    const got = reqs(`const s0 = { base: "/api" }; ${steps.join("\n")}
+        fetch(s11.base + "/items"); fetch(s11.missing + "/other");`);
+    expect(got).toContain("GET /api/items");
+    expect(Date.now() - start).toBeLessThan(5000);
+}, 60_000);

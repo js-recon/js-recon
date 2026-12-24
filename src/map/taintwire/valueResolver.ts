@@ -768,8 +768,15 @@ export const makeResolver = (g: FlowGraph) => {
         return ev(kid(m, "value"), e);
     };
     /** What `v.key` may be; empty when `v` is known not to have it. */
-    const prop = (v: Val, key: string, depth = 0): Val[] => {
+    const prop = (v: Val, key: string, depth = 0, seen?: Map<Val, Val[]>): Val[] => {
         if (depth > 12) return [];
+        // merged objects nest (a reducer's state holds its earlier states), so lookups in them count as work too
+        if (stack === 0 && depth === 0) steps = 0;
+        total++;
+        if (++steps > STEPS_PER_VALUE) {
+            cut();
+            return [{ k: "unk", label: `MemberExpression -> ${key}` }];
+        }
         switch (v.k) {
             case "obj": {
                 const ps = kids(v.node, "properties");
@@ -778,7 +785,7 @@ export const makeResolver = (g: FlowGraph) => {
                     if (ps[i].type === "SpreadElement") {
                         const src = kid(ps[i], "argument")!;
                         const vs = ev(src, v.env);
-                        const got = vs.flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1)));
+                        const got = vs.flatMap((x) => (x.k === "unk" ? [] : prop(x, key, depth + 1, seen)));
                         if (got.length)
                             return uniqBy(
                                 vs.some((x) => x.k === "unk") ? [...got, ...propRest(ps, i, key, v.env, depth)] : got
@@ -798,13 +805,20 @@ export const makeResolver = (g: FlowGraph) => {
                 return w.length ? w : vague ? [vague] : [];
             }
             case "merge": {
+                seen ??= new Map();
+                if (seen.has(v)) return seen.get(v)!;
+                seen.set(v, []);
                 let vague: Val[] = [];
                 for (let i = v.layers.length - 1; i >= 0; i--) {
-                    const got = v.layers[i].flatMap((x) => prop(x, key, depth + 1));
+                    const got = uniqBy(v.layers[i].flatMap((x) => prop(x, key, depth + 1, seen)));
                     const sure = got.filter((x) => x.k !== "unk" && x.k !== "nil");
-                    if (sure.length) return uniqBy(sure);
+                    if (sure.length) {
+                        seen.set(v, sure);
+                        return sure;
+                    }
                     if (!vague.length) vague = got;
                 }
+                seen.set(v, vague);
                 return vague;
             }
             case "rec": {
@@ -875,13 +889,22 @@ export const makeResolver = (g: FlowGraph) => {
         return [];
     };
     /** The method `key` in Babel's `createClass(C, [{key, value: function () {}}], [statics])`: argument 1 or 2. */
-    const compiledMethod = (cls: FlowNode, key: string, list: 1 | 2): FlowNode | undefined =>
-        (definedAs.get("value") ?? []).find((f) => {
-            if (f.parent?.type !== "ObjectProperty" || ownerOf(f) !== cls) return false;
-            const o = f.parent.parent!;
-            const named = kids(o, "properties").find((q) => keyName(q) === "key");
-            return o.parent?.idx === list && ev(kid(named, "value")).some((x) => x.k === "str" && x.s === key);
-        });
+    const compiledMethod = (cls: FlowNode, key: string, list: 1 | 2): FlowNode | undefined => {
+        if (!compiled) {
+            compiled = new Map();
+            for (const f of definedAs.get("value") ?? []) {
+                const o = f.parent?.type === "ObjectProperty" ? f.parent.parent! : undefined;
+                if (o?.parent?.type !== "ArrayExpression" || o.parent.key !== "arguments") continue;
+                const named = kids(o, "properties").find((q) => keyName(q) === "key");
+                const owner = named && ownerOf(f);
+                if (!owner) continue;
+                if (!compiled.has(owner)) compiled.set(owner, new Map());
+                for (const k of texts(ev(kid(named, "value")))) compiled.get(owner)!.set(`${o.parent.idx} ${k}`, f);
+            }
+        }
+        return compiled.get(cls)?.get(`${list} ${key}`);
+    };
+    let compiled: Map<FlowNode, Map<string, FlowNode>> | undefined; // class -> "<list> <key>" -> method
     /** `this.key` of an instance: fields, methods, accessors, `this.key = v` anywhere in the class, then the superclass. */
     const field = (v: Val & { k: "inst" }, key: string, depth: number): Val[] => {
         const cls = v.cls!;
@@ -1605,7 +1628,7 @@ export const makeResolver = (g: FlowGraph) => {
                 return joined(
                     qs.flatMap((q, i): Part[] => {
                         const text = { vs: [q.value ?? ""] };
-                        return xs[i] ? [text, { vs: strings(xs[i], e), n: xs[i] }] : [text];
+                        return xs[i] ? [text, part(xs[i], e)] : [text];
                     })
                 );
             }
@@ -1784,7 +1807,13 @@ export const makeResolver = (g: FlowGraph) => {
         return out.length ? [...new Set(out)] : [""];
     };
 
-    const part = (n: FlowNode, e?: Env): Part => ({ vs: strings(n, e), ...(n.type !== "StringLiteral" && { n }) });
+    const part = (n: FlowNode, e?: Env): Part => {
+        if (n.type === "StringLiteral") return { vs: strings(n, e) };
+        const vs = strings(n, e);
+        // `/notes/${note.id}` over sample data: the ids are examples, not endpoints
+        const ids = vs.length > 1 && vs.every((x) => /^\d+$/.test(x)) && n.type === "MemberExpression";
+        return { vs: ids ? [textOf(unknown(n, e))] : vs, n };
+    };
 
     // ---- callers ---------------------------------------------------------------------------------------------------
     const siteMemo = new Map<FlowNode, CallSite[]>();

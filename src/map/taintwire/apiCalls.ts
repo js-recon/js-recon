@@ -57,6 +57,8 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
     const url = raw
         .trim()
         .replace(SAME_ORIGIN, "")
+        // `location.protocol + "//host/x"`, `scheme + "://" + host`, and an unknown prefix of a whole URL
+        .replace(/^\[[^\][]*protocol\]:?(?=\/\/)|^\[[^\][]*\]:(?=\/\/)|^(?:\[[^\][]*\])+(?=https?:\/\/)/, "")
         // `//users/1` is a path joined with an empty base, not a host
         .replace(/^\/\/(?=[\w-]+(?:\/|$))(?!localhost\b)/, "/")
         .replace(/^\.(?=\/)/, "");
@@ -338,7 +340,8 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
     const unresolved = r.callsNamed("fetch").filter((c) => !fetchCalls.has(c) && !c.callees.length);
     const own = new Set(unresolved.filter(ownFetch));
     for (const c of [...unresolved.filter((c) => !own.has(c)), ...own])
-        if (!explained.has(c)) fetchLike(c, 1, "likely");
+        if (!explained.has(c))
+            fetchLike(c, 1, kid(kid(c, "callee"), "object")?.type === "ThisExpression" ? "known" : "likely");
 
     // Nuxt's compiled `useFetch(url, opts)` / `useLazyFetch`: the compiler appends a `"$<hash>"` key argument, and the
     // composable itself is an anonymous import by then.
