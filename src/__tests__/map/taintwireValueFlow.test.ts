@@ -617,6 +617,27 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET https://h.example/socket", "POST https://h.example/socket"]);
     });
 
+    it("keeps an unknown part inside a path rather than its empty default", () => {
+        expect(
+            reqs(
+                `function setup(e) { fetch(\`/api\${e.entity ?? ""}/export\`); fetch(\`/search\${e.query ?? ""}\`); fetch((e.base || "") + "/users"); }`
+            )
+        ).toEqual(["GET /api[MemberExpression -> e.entity]/export", "GET /search", "GET /users"]);
+    });
+
+    it("applies writes to the pathname and search of a URL", () => {
+        expect(
+            reqs(`
+            function load(url) { const d = new URL(url); d.pathname = d.pathname.replace(/\\/$/, "") + "/data.json"; d.searchParams.append("x", "1"); return fetch(d.href); }
+            load(new URL("/a/", "https://h.example")); load(new URL("/b", location.href));
+            const e = new URL("https://h.example"); e.pathname = \`/v1/\${id}\`; e.search = "a=1"; fetch(e.toString());`)
+        ).toEqual([
+            "GET [MemberExpression -> location.href]/b/data.json?x=1",
+            "GET https://h.example/a/data.json?x=1",
+            "GET https://h.example/v1/[var id]?a=1",
+        ]);
+    });
+
     it("follows a client stored as the global $fetch, with its base", () => {
         expect(
             reqs(`

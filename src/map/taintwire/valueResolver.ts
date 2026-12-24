@@ -1478,7 +1478,9 @@ export const makeResolver = (g: FlowGraph) => {
     };
     const urlRecord = (href: string, node: FlowNode, env?: Env): Val => {
         reads(env);
-        const [, origin = "", rest = ""] = /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*)?([\s\S]*)$/i.exec(href) ?? [];
+        // an unknown base before a path stands where the origin would
+        const [, origin = "", rest = ""] =
+            /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001(?=\/))?([\s\S]*)$/i.exec(href) ?? [];
         return {
             k: "rec",
             node,
@@ -1494,10 +1496,25 @@ export const makeResolver = (g: FlowGraph) => {
     };
     const withAppended = (url: Val & { k: "rec" }): string => {
         const e = url.env; // where it was made: the parameters are appended there
-        const href = textOf(url);
+        let href = textOf(url);
+        const uses = [...reached(url.node!)];
+        // u.pathname = "/x", u.search = "a=1"
+        for (const part of ["pathname", "search"] as const)
+            for (const x of uses) {
+                const w = x.key === "object" && keyName(x.parent!) === part ? x.parent! : undefined;
+                const a = w?.key === "left" && w.parent?.operator === "=" ? w.parent : undefined;
+                const to = a && runs(a, e) !== false ? texts(ev(kid(a, "right"), e))[0] : undefined;
+                if (to === undefined) continue;
+                const [, base, path, query] =
+                    /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001)?([^?#]*)(\?[^#]*)?/i.exec(href)!;
+                href =
+                    part === "pathname"
+                        ? `${base ?? ""}${to.startsWith("/") || to.startsWith(OPEN) ? "" : "/"}${to}${query ?? ""}`
+                        : `${base ?? ""}${path}${to && !to.startsWith("?") ? "?" : ""}${to}`;
+            }
         // u.searchParams.set(k, v)
         const qs: string[] = [];
-        for (const x of reached(url.node!)) {
+        for (const x of uses) {
             const sp =
                 x.key === "object" && x.parent?.type === "MemberExpression" && keyName(x.parent) === "searchParams"
                     ? x.parent

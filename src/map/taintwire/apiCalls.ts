@@ -197,7 +197,16 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
             const tails = new Set(
                 all.filter((u) => !u.startsWith("[")).map((u) => u.replace(/^(?:https?:)?\/\/[^/]*/i, ""))
             );
-            const kept = all.filter((u) => !(u.startsWith("[") && tails.has(u.replace(/^(?:\[[^\][]*\])+/, ""))));
+            // `"/api" + (cfg.path ?? "") + "/export"`: here the empty default says less than `/api[cfg.path]/export`
+            const unfilled = new Set(
+                all.flatMap((u) => {
+                    const bare = u.replace(/(?<=[^/[\]])\[[^\][]*\](?=\/)/g, "");
+                    return bare === u ? [] : [bare];
+                })
+            );
+            const kept = all.filter(
+                (u) => !(u.startsWith("[") && tails.has(u.replace(/^(?:\[[^\][]*\])+/, ""))) && !unfilled.has(u)
+            );
             if (!kept.length) return;
             found = true;
             via.forEach((c) => explained.add(c));
