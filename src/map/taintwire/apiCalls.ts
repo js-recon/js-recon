@@ -67,13 +67,16 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
     if (literal.includes(" ") && (sure === "likely" || !/^(?:https?:\/)?\/[\w-]/.test(url))) return undefined;
     if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return undefined; // data:, blob:, javascript:, ws:
     const [, host = "", rest] = /^((?:https?:)?\/\/[^/?#]*|(?:\[[^\][]*\])+)?([^]*)$/i.exec(url)!;
-    const cut = rest.search(/[?#]/);
+    // `url + "&page=2"`: the unknown part already has the `?`
+    const cut = rest.search(/[?#]|(?:^|(?<=\]))&(?=[\w.-]+=)/);
     // servers read `//` and `/./` as `/`
     const path = (cut < 0 ? rest : rest.slice(0, cut)).replace(/(?<!:)\/(?:\.?\/)+/g, "/");
     const words = path.replace(HOLE, "");
-    const clean = host + path + (cut < 0 ? "" : rest.slice(cut));
+    const clean = host + path + (cut < 0 ? "" : rest.slice(cut).replace(/^&/, "?"));
     if (/^(?:https?:)?\/\//i.test(host)) {
         if (!/\/\/[\w[-]/.test(host)) return undefined;
+        // reserved for documentation (RFC 2606): a placeholder until the real URL is set
+        if (path.length < 2 && /\/\/(?:www\.)?example\.(?:com|net|org)$/i.test(host)) return undefined;
         return /\w/.test(words) || /\w/.test(host.replace(HOLE, "").replace(/^https?:/i, "")) ? clean : undefined;
     }
     if (host) {

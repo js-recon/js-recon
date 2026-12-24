@@ -440,6 +440,40 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /a/x", "GET /b/y", "GET /c/[MemberExpression -> form.querySelector().value]"]);
     });
 
+    it("doesn't take a query added to an unknown URL, or a placeholder URL, for an endpoint", () => {
+        expect(
+            reqs(`fetch(cfg.url + "&lastEventId=" + id); fetch(new URL("https://example.com"));
+                fetch("/feed/" + name + "&since=" + t); fetch("/a&b=1/c");`)
+        ).toEqual(["GET /a&b=1/c", "GET /feed/[var name]?since=[var t]"]);
+    });
+
+    it("applies a parameter's default when the caller passes nothing", () => {
+        const code = (head: string) => `async function call(path, cfg, ${head}
+                const init = {}; if (req?.body) { init.body = JSON.stringify(req.body); init.method = "POST"; }
+                return fetch(cfg.base + path, init);
+            }
+            const cfg = { base: "/api" };
+            call("/csrf", cfg); call("/session", cfg, { body: { a: 1 }, req: { body: { a: 1 } } });`;
+        const want = ["GET /api/csrf", "POST /api/session"];
+        expect(reqs(code("req = {}) {"))).toEqual(want);
+        expect(reqs(code("{ req } = {}) {"))).toEqual(want);
+        expect(
+            reqs(
+                code(
+                    ") { const { ctx, req = ctx?.req } = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : {};"
+                )
+            )
+        ).toEqual(want);
+    });
+
+    it("lets the callers of a function that hands its parameter on decide a condition", () => {
+        expect(
+            reqs(`const call = (path, opts) => fetch("/api" + path, { method: opts?.body ? "POST" : "GET" });
+                const token = (o) => call("/csrf", o); const session = (o) => call("/session", o);
+                token(); session({ body: "x" });`)
+        ).toEqual(["GET /api/csrf", "POST /api/session"]);
+    });
+
     it("splits a URL that isn't fully known", () => {
         expect(
             reqs(`const send = (url, method) => {

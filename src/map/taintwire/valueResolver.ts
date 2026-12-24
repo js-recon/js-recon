@@ -546,19 +546,30 @@ export const makeResolver = (g: FlowGraph) => {
     /** The parameter `n` reads (`arguments[1]` too), what the caller passed for it, [NIL] when nothing. */
     const passed = (n: FlowNode | undefined, e?: Env, depth = 0): Val[] | undefined => {
         if (!n || depth > 6) return undefined;
-        const from = (fn: FlowNode, i: number, steps: string[] = []): Val[] | undefined => {
+        const walk = (vs: Val[] | undefined, steps: string[]): Val[] | undefined => {
+            for (const s of steps) {
+                const next = vs?.map((v) => propOrNil(v, s));
+                if (!next || next.some((x) => !x)) return undefined;
+                vs = next.flatMap((x) => x!);
+            }
+            return vs;
+        };
+        // `f(a, opts = {})` called as f(a)
+        const orDefault = (vs: Val[] | undefined, dflt: FlowNode | undefined): Val[] | undefined => {
+            if (!vs || !dflt || !vs.some((v) => v.k === "nil")) return vs;
+            const d = /Literal$/.test(dflt.type) ? ev(dflt, e) : passed(dflt, e, depth + 1);
+            return d && [...vs.filter((v) => v.k !== "nil"), ...d];
+        };
+        const from = (fn: FlowNode, i: number): Val[] | undefined => {
             const frame = frameOf(fn, e);
             if (!frame) {
                 open.add(fn);
                 need.add(fn);
                 return undefined;
             }
-            let vs = frame.arg(i) ?? [NIL];
-            for (const s of steps) {
-                const next = vs.map((v) => propOrNil(v, s));
-                if (next.some((x) => !x)) return undefined;
-                vs = next.flatMap((x) => x!);
-            }
+            const vs = frame.arg(i) ?? [NIL];
+            // the caller hands its own parameter on: its callers decide
+            for (const v of vs) if (v.k === "unk" && v.who && binds.size) need.add(v.who);
             return vs;
         };
         if (n.type === "AssignmentExpression" && n.operator === "=") return passed(kid(n, "right"), e, depth + 1);
@@ -567,7 +578,7 @@ export const makeResolver = (g: FlowGraph) => {
             const key = keyName(n);
             if (key === undefined) return undefined;
             const own = obj.type === "Identifier" && obj.decl?.from[0]?.type === "ObjectExpression";
-            if (own && memberWrites.has(key)) return undefined;
+            if (own && memberWrites.get(key)?.some((w) => w.obj.decl === obj.decl)) return undefined;
             if (obj.type === "Identifier" && obj.name === "arguments" && !obj.decl) {
                 const fn = /^\d+$/.test(key) ? thisScope(n) : undefined;
                 return fn && from(fn, Number(key));
@@ -577,15 +588,25 @@ export const makeResolver = (g: FlowGraph) => {
         }
         // `const o = {...opts}; if (o.json) ...`: only what `o` starts with
         if (n.type === "ObjectExpression") return [{ k: "obj", node: n, env: e }];
+        if (n.type === "ConditionalExpression") {
+            const t = holds(kid(n, "test"), e);
+            return t === undefined ? undefined : passed(kid(n, t ? "consequent" : "alternate"), e, depth + 1);
+        }
         if (n.type !== "Identifier" || !n.decl) return undefined;
         const slot = slotOf(n.decl);
+        const dflt = defaultOf(n.decl)[0];
         const fn = slot?.root.parent;
         if (slot && fn && isFn(fn) && slot.root.key === "params") {
-            // reassigned, defaulted or rest: more than what was passed
-            if (n.decl.from.length || slot.rest || slot.root.type === "AssignmentPattern" || defaultOf(n.decl).length)
-                return undefined;
-            return from(fn, slot.root.idx, slot.steps);
+            const whole = slot.root.type === "AssignmentPattern" ? kid(slot.root, "right") : undefined;
+            // reassigned or rest: more than what was passed
+            if (slot.rest || n.decl.from.some((x) => x !== dflt && x !== whole)) return undefined;
+            const vs = orDefault(from(fn, slot.root.idx), whole);
+            return slot.steps.length ? orDefault(walk(vs, slot.steps), dflt) : vs;
         }
+        // const { req = {} } = opts
+        const at = slot?.root.parent;
+        if (slot?.steps.length && !slot.rest && at?.type === "VariableDeclarator" && !varWrites.has(n.decl))
+            return orDefault(walk(passed(kid(at, "init"), e, depth + 1), slot.steps), dflt);
         return n.decl.from.length === 1 ? passed(n.decl.from[0], e, depth + 1) : undefined;
     };
     /** `v.key`, [NIL] when `v` surely has no such property, undefined when that isn't known. */
@@ -653,7 +674,9 @@ export const makeResolver = (g: FlowGraph) => {
             (/^(?:String|Numeric|Boolean|Null)Literal$/.test(x.type) ||
                 (x.type === "UnaryExpression" && x.operator === "void"))
                 ? ev(x, e)[0]
-                : undefined;
+                : x?.type === "Identifier" && x.name === "undefined" && !x.decl
+                  ? NIL
+                  : undefined;
         const [value, to] = constant(l) ? [r, constant(l)] : [l, constant(r)];
         const vs = to && passed(value, e);
         if (!vs) return undefined;
