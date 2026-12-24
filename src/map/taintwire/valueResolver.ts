@@ -731,6 +731,15 @@ export const makeResolver = (g: FlowGraph) => {
         let sure: boolean | undefined = true;
         for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
             const p = x.parent;
+            // the other branch than the one `given` is in
+            if (
+                given &&
+                /^(?:If|Conditional)/.test(p.type) &&
+                x.key !== "test" &&
+                within(given, p) &&
+                !within(given, x)
+            )
+                if (!within(given, kid(p, "test")!)) return false;
             // `if (id) return a(); return b();`
             if (p.type === "BlockStatement" && x.key === "body" && !given)
                 for (const s of kids(p, "body").slice(0, x.idx))
@@ -769,17 +778,40 @@ export const makeResolver = (g: FlowGraph) => {
     const builtUp = (n: FlowNode, e?: Env): Val[] | undefined => {
         const d = n.decl;
         const ws = (d && varWrites.get(d)) ?? [];
-        if (d?.parent?.type !== "VariableDeclarator" || !ws.some((w) => w.operator === "+=")) return undefined;
+        const param = d?.key === "params"; // `path = "/v2/" + path` is no longer what was passed
+        if (
+            !d ||
+            !ws.length ||
+            !(param || (d.parent?.type === "VariableDeclarator" && ws.some((w) => w.operator === "+=")))
+        )
+            return undefined;
         const fn = enclosingFn(n);
         if (ws.some((w) => enclosingFn(w) !== fn)) return undefined;
         const out: Val[] = [];
+        // `if (v) u += "a"; else u += "b";`: one of them ran. Where the outermost such `if` around `w` starts.
+        const branches = (w: FlowNode, top?: FlowNode): FlowNode | undefined => {
+            let at: FlowNode | undefined = w;
+            for (let x = w; x !== top && x.parent && !isFn(x.parent); x = x.parent) {
+                const p = x.parent;
+                if (p.type === "LogicalExpression" && x.key === "right") return undefined;
+                if (!/^(?:If|Conditional)/.test(p.type) || x.key === "test") continue;
+                const other = kid(p, x.key === "alternate" ? "consequent" : "alternate");
+                if (!other || !ws.some((y) => within(y, other) && branches(y, other))) return undefined;
+                at = p;
+            }
+            return at;
+        };
+        let floor = 0;
         for (const w of ws.filter((x) => x.end <= n.start).sort((a, b) => b.start - a.start)) {
+            if (w.end <= floor) return uniqBy(out);
             const ran = runs(w, e, n);
             if (ran === false) continue;
+            if (ran === undefined && !repeats(w)) floor = Math.max(floor, branches(w)?.start ?? 0);
             out.push(...ev(w, e));
             if (ran && !repeats(w)) return uniqBy(out);
         }
-        out.push(...ev(kid(d.parent, "init"), e));
+        if (floor) return uniqBy(out);
+        out.push(...(param ? evalDecl(d, e, true) : ev(kid(d.parent, "init"), e)));
         return out.length ? uniqBy(out) : undefined;
     };
 
@@ -891,6 +923,8 @@ export const makeResolver = (g: FlowGraph) => {
                     const got = uniqBy(v.layers[i].flatMap((x) => prop(x, key, depth + 1, seen)));
                     const sure = got.filter((x) => x.k !== "unk" && x.k !== "nil");
                     if (sure.length) return sure;
+                    // `{path: "/a", ...opts}`: a caller's options can have it
+                    for (const x of v.layers[i]) if (x.k === "unk" && x.who) need.add(x.who);
                     if (!vague.length) vague = got;
                 }
                 return vague;
@@ -1132,7 +1166,7 @@ export const makeResolver = (g: FlowGraph) => {
         if (key === "then") return recv().filter((v) => v.k !== "unk");
         return [];
     };
-    const evalDecl = (d: FlowNode, e?: Env): Val[] => {
+    const evalDecl = (d: FlowNode, e?: Env, first = false): Val[] => {
         const p = d.parent;
         if (p && d.key === "id") {
             if (isFn(p)) return [{ k: "fn", node: p, env: e }];
@@ -1161,7 +1195,7 @@ export const makeResolver = (g: FlowGraph) => {
             }
             const dflt = defaultOf(d).flatMap((x) => ev(x, e));
             // other writes to the parameter
-            for (const s of d.from)
+            for (const s of first ? [] : d.from)
                 if (s.type === "AssignmentExpression" || s.type === "UpdateExpression") out.push(...ev(s, e));
             const all = [...dflt, ...out];
             return all.length ? all : frame && (got ?? []).every((v) => v.k === "nil") ? [NIL] : [unknown(d, e, got)];
@@ -1313,8 +1347,13 @@ export const makeResolver = (g: FlowGraph) => {
         if (/^(?:[a-z][\w+.-]*:)?\/\//i.test(path) || !base) return path;
         const origin = /^((?:[a-z][\w+.-]*:)?\/\/[^/]*|\uE000[^\uE001]*\uE001)/i.exec(base)?.[0] ?? "";
         if (path.startsWith("/")) return origin + path;
-        if (path.startsWith(OPEN)) return path; // may be absolute itself
-        return base.replace(/[^/]*$/, "") + path;
+        // may be absolute itself, more likely so with the page as its base
+        if (path.startsWith(OPEN) && /^\uE000[^\uE001]*(?:location|document|import\.meta)/.test(base)) return path;
+        const dir = base
+            .slice(origin.length)
+            .replace(/[?#][^]*$/, "")
+            .replace(/[^/]*$/, "");
+        return `${origin}${dir.startsWith("/") || !origin ? dir : "/"}${path}`;
     };
     /** `key=value&…` for `new URLSearchParams(x)` / an axios `params` object. */
     const queryOf = (vs: Val[]): string => {
@@ -1356,6 +1395,7 @@ export const makeResolver = (g: FlowGraph) => {
                 ["origin", [str(origin)]],
                 ["pathname", [str(rest.replace(/[?#][\s\S]*$/, ""))]],
                 ["search", [str(/\?[^#]*/.exec(rest)?.[0] ?? "")]],
+                ["hash", [str(/#[^]*/.exec(rest)?.[0] ?? "")]],
             ]),
         };
     };
@@ -1386,7 +1426,7 @@ export const makeResolver = (g: FlowGraph) => {
         for (const c of ev(kid(n, "callee"), e)) {
             if (c.k === "cls" || c.k === "fn") {
                 const cfg = args[0] ? ev(args[0], e) : [];
-                if (cfg.some((v) => CLIENT_CLASS_KEYS.some((k) => prop(v, k).length)))
+                if (cfg.some((v) => v.k !== "unk" && CLIENT_CLASS_KEYS.some((k) => prop(v, k).length)))
                     out.push({ k: "client", config: cfg });
                 else out.push({ k: "inst", cls: c.node, node: n, env: e });
             } else if (c.k === "unk" && c.glob) {

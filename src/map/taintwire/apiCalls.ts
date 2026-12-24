@@ -61,6 +61,8 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
         .replace(/^\[[^\][]*protocol\]:?(?=\/\/)|^\[[^\][]*\]:(?=\/\/)|^(?:\[[^\][]*\])+(?=https?:\/\/)/, "")
         // `//users/1` is a path joined with an empty base, not a host
         .replace(/^\/\/(?=[\w-]+(?:\/|$))(?!localhost\b)/, "/")
+        // `https://${db}${path}.json`: hosts don't end like that
+        .replace(/^((?:https?:)?\/\/\[[^\][]*\])(?=(?:\[[^\][]*\])+\.(?:json|js|xml|html?|php|txt)(?:[?#]|$))/i, "$1/")
         .replace(/^\.(?=\/)/, "");
     const literal = url.replace(HOLE, "");
     if (/[\t\n\r<>"`\\^|]/.test(literal)) return undefined;
@@ -87,7 +89,8 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
     }
     if (path === "/") return direct ? clean : undefined; // a lone "/" is usually some join helper's fallback
     if (path.startsWith("/")) return /\w/.test(words) ? clean : undefined;
-    if (/^(?:\.\.\/)?[\w@.~%-]+\/[^:]*$/.test(path) && sure !== "likely") return clean;
+    if (/^(?:\.\.\/)*[\w@.~%-]+\/?[^:]*$/.test(path) && /\//.test(path) && sure !== "likely")
+        return clean.replace(/^(?:\.\.\/)+/, "/");
     return sure === "client" && /^[\w@.~%-]+$/.test(path) ? clean : undefined;
 };
 

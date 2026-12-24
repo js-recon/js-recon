@@ -521,6 +521,50 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["POST https://w.example.org/api/upload"]);
     });
 
+    it("follows a path built up in a parameter, and one of several branches", () => {
+        expect(
+            reqs(`
+            function link(e, t) { e = "/v2/models/" + e; t = t || {}; skip(t.g) || (e += "/grades/" + t.g); e += "/link"; return fetch(e); } link("m1", z);
+            function file(v, w) { var u = "/a/"; if (v) u += "one.json"; else if (w) { u += "two.json"; } else u += "three.json"; return fetch(u); } file(n, m);`)
+        ).toEqual([
+            "GET /a/one.json",
+            "GET /a/three.json",
+            "GET /a/two.json",
+            "GET /v2/models/m1/grades/[MemberExpression -> z.g]/link",
+            "GET /v2/models/m1/link",
+        ]);
+    });
+
+    it("lets a caller's options replace the defaults they're merged into", () => {
+        expect(
+            reqs(`
+            function Engine(t) { this.opts = Object.assign({ path: "/engine.io" }, t); fetch("https://h.example.net" + this.opts.path + "/q"); }
+            function Manager(t) { (t = t || {}).path = t.path || "/socket.io"; new Engine(t); } new Manager();`)
+        ).toEqual(["GET https://h.example.net/socket.io/q"]);
+    });
+
+    it("puts hosts, bases and relative paths where they belong", () => {
+        expect(
+            reqs(`
+            fetch("https://" + r.host + r.path + ".json"); fetch("../../rel/x.json"); fetch(new URL("rel/a", "https://a.example.net").toString());
+            fetch(new URL(\`\${c.index}/_search\`, "https://b.example.net").href);
+            const u = new URL("/cart/" + id, "https://c.example.net"); fetch(u.pathname + u.search + u.hash);`)
+        ).toEqual([
+            "GET /cart/[var id]",
+            "GET /rel/x.json",
+            "GET https://[MemberExpression -> r.host]/[MemberExpression -> r.path].json",
+            "GET https://a.example.net/rel/a",
+            "GET https://b.example.net/[MemberExpression -> c.index]/_search",
+        ]);
+        // a storage wrapper isn't a client because of what it's made with
+        expect(
+            reqs(`
+            const k = (function (w) { try { const e = window[w]; return new Store(e); } catch (x) {} })("localStorage");
+            function Store(d) { this.d = d; } Store.prototype.get = function (e) { return JSON.parse(this.d.getItem(e)); }; Store.prototype.set = function (e, v) { this.d.setItem(e, v); };
+            k.set("failed", true); const bad = () => true === k.get("failed"), h = k.get("host:" + z) || q;`)
+        ).toEqual([]);
+    });
+
     it("copes with a property written under a condition on that property", () => {
         expect(
             reqs(`
