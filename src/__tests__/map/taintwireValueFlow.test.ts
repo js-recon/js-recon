@@ -658,6 +658,28 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["POST /api/x"]);
     });
 
+    it("keeps the ? of a query that is added under conditions", () => {
+        expect(
+            reqs(`
+            function flags(r, t, o) { let c = "", s = "/evalx/" + r; t && (c = "h=" + t); o && (c = c + (c ? "&" : "") + "why=1"); return fetch(s + (c ? "?" : "") + c); }
+            flags(env, hash, opt.why);`)
+                .join("\n")
+                .split(/[\n|]/)
+                .filter((u) => u.includes("=") && !u.includes("?"))
+        ).toEqual([]);
+    });
+
+    it("takes the host after an unknown scheme for a host, not a path segment", () => {
+        expect(
+            reqs(`
+            const host = \`\${cfg.proto()}//\${cfg.host}\`; fetch(\`\${host}/embed/\${id}\`);
+            axios.create({ baseURL: cfg.base }).get(\`\${d.scheme}://\${d.host}/api/\${d.id}\`);`)
+        ).toEqual([
+            "GET //[MemberExpression -> cfg.host]/embed/[var id]",
+            "GET //[MemberExpression -> d.host]/api/[MemberExpression -> d.id]",
+        ]);
+    });
+
     it("applies writes to the pathname and search of a URL", () => {
         expect(
             reqs(`

@@ -58,7 +58,10 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
         .trim()
         .replace(SAME_ORIGIN, "")
         // `location.protocol + "//host/x"`, `scheme + "://" + host`, and an unknown prefix of a whole URL
-        .replace(/^\[[^\][]*protocol\]:?(?=\/\/)|^\[[^\][]*\]:(?=\/\/)|^(?:\[[^\][]*\])+(?=https?:\/\/)/, "")
+        .replace(
+            /^\[[^\][]*protocol\]:?(?=\/\/)|^\[[^\][]*\]:(?=\/\/)|^\[[^\][]*\](?=\/\/\[)|^(?:\[[^\][]*\])+(?=https?:\/\/)/,
+            ""
+        )
         // `//users/1` is a path joined with an empty base, not a host
         .replace(/^\/\/(?=[\w-]+(?:\/|$))(?!localhost\b)/, "/")
         // `https://${db}${path}.json`: hosts don't end like that
@@ -97,8 +100,11 @@ export const endpointUrl = (raw: string, sure: "known" | "client" | "likely", di
 const flat = (v: unknown): string =>
     v === undefined || v === null ? "" : typeof v === "string" ? v : JSON.stringify(v);
 
+// `${scheme}://${host}` is a whole URL
 const withBase = (base: string, url: string): string =>
-    !base || /^(?:https?:)?\/\//i.test(url) ? url : `${base.replace(/\/$/, "")}/${url.replace(/^\//, "")}`;
+    !base || /^(?:https?:|\[[^\][]*\]:|\uE000[^\uE001]*\uE001:)?\/\//i.test(url)
+        ? url
+        : `${base.replace(/\/$/, "")}/${url.replace(/^\//, "")}`;
 
 const parseObject = (s: string): Record<string, unknown> | undefined => {
     if (!s.startsWith("{")) return undefined;
@@ -204,8 +210,14 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
                     return bare === u ? [] : [bare];
                 })
             );
+            // `path + (qs ? "?" : "") + qs`: `/pathq=1` and `/path&q=1` are the two conditions decided differently
+            const joined = (u: string) => u.replace(/[?&]/g, "");
+            const queried = new Set(all.filter((u) => u.includes("?")).map(joined));
             const kept = all.filter(
-                (u) => !(u.startsWith("[") && tails.has(u.replace(/^(?:\[[^\][]*\])+/, ""))) && !unfilled.has(u)
+                (u) =>
+                    !(u.startsWith("[") && tails.has(u.replace(/^(?:\[[^\][]*\])+/, ""))) &&
+                    !unfilled.has(u) &&
+                    (u.includes("?") || !u.includes("=") || !queried.has(joined(u)))
             );
             if (!kept.length) return;
             found = true;
