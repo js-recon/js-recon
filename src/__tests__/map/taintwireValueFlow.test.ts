@@ -706,6 +706,39 @@ describe("taintwire request hosts and ids", () => {
         ]);
     });
 
+    it("takes protocol, host and port of the page as its own origin", () => {
+        expect(
+            reqs(`
+            const abs = (e) => { var t = location.protocol + "//" + location.hostname + (location.port ? ":" + location.port : ""); if (!e) return t; var n = e; return n.match(/^https?:\\/\\//) || (n = "" + t + n), n; };
+            fetch(new URL(abs("/lookup")).toString()); fetch(new URL(abs("/other")).pathname);`)
+        ).toEqual(["GET /lookup", "GET /other"]);
+    });
+
+    it("lets the outer of two nested writes to a variable count", () => {
+        expect(
+            reqs(`
+            const host = () => "h." + x.y + ".com"; function url(e) { var n = e.host, s = void 0 === n ? "" : n; (s = (s = "function" == typeof s ? s() : s) || host()); return "https://" + s + "/events"; }
+            fetch(url({}));`)
+        ).toContain("GET https://h.[MemberExpression -> x.y].com/events");
+    });
+
+    it("follows a loop that joins URL parts from rest parameters", () => {
+        expect(
+            reqs(`
+            const LEAD = /^\\.?\\//; const some = (u) => u && u !== "/"; const slash = (u = "", r) => (r ? /\\/$|\\/\\?/.test(u) : u.endsWith("/")); const end = (u = "", r) => { if (!r) return slash(u) ? u : u + "/"; return u; };
+            function join(e, ...t) { let n = e || ""; for (let e of t.filter((e) => some(e))) if (n) { let t = e.replace(LEAD, ""); n = end(n) + t; } else n = e; return n; }
+            fetch(join("/api", "/users/", "me")); fetch(join("", "/_i18n", "en", "messages.json")); fetch(join(join("/v1/", "a"), "b/c")); fetch(join(cfg.host, "list"));`)
+        ).toEqual(["GET /_i18n/en/messages.json", "GET /api/users/me", "GET /list", "GET /v1/a/b/c"]);
+    });
+
+    it("cuts an ending off only the text that has it", () => {
+        expect(
+            reqs(`
+            const get = (a) => { const r = a.endsWith("/") ? a.slice(0, -1) : a; return fetch(r); }; get("/live/"); get("/stats"); get(k.x + "/v1/all");
+            function q(e) { return "&" === e[e.length - 1] && (e = e.slice(0, -1)), e; } fetch(q("/q/list")); fetch("/abcd".slice(0, -1));`)
+        ).toEqual(["GET /abc", "GET /live", "GET /q/list", "GET /stats", "GET [MemberExpression -> k.x]/v1/all"]);
+    });
+
     it("applies successive writes to one URL in order", () => {
         expect(
             reqs(`

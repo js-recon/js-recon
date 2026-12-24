@@ -214,7 +214,9 @@ const optional = (n: FlowNode): boolean =>
  */
 const joined = (parts: Part[], after: () => string[] = () => []): Val[] =>
     cross(
-        parts.map(({ vs, n }, i) => {
+        parts.map(({ vs: all, n }, i) => {
+            // `(x.endsWith("/") ? x : x + "/") + "a"` with an unknown `x`: there is one slash either way
+            const vs = all.filter((x) => !(x.endsWith("\uE001") && i < parts.length - 1 && all.includes(`${x}/`)));
             // `/list/${page}/${size}` in `(page = 1, size = 50) => ...`: examples of a path parameter
             const p = n?.type === "Identifier" ? n.decl : undefined;
             if (
@@ -694,6 +696,8 @@ export const makeResolver = (g: FlowGraph) => {
             return ts && !ts.includes(undefined) ? ts.map((t) => str(t!)) : undefined;
         }
         if (n.type !== "Identifier" || !n.decl) return undefined;
+        const now = boundTo(n.decl, e);
+        if (now) return builtUp(n, e) ?? now.vs;
         const slot = slotOf(n.decl);
         const dflt = defaultOf(n.decl)[0];
         const fn = slot?.root.parent;
@@ -750,14 +754,19 @@ export const makeResolver = (g: FlowGraph) => {
         bs.length && bs.every((b) => b === bs[0]) ? bs[0] : undefined;
     const pathNow = new Map<FlowNode, string>(); // `new URL()` -> its path while the writes to it are applied
     let assumed = new Map<FlowNode, boolean>(); // tests whose outcome is being tried
+    let following = new Map<FlowNode, { vs: Val[]; loop: FlowNode; e?: Env }>(); // variables of a loop that is being followed
+    const boundTo = (d: FlowNode | null | undefined, e?: Env) => {
+        const b = d ? following.get(d) : undefined;
+        return b && b.e?.id === e?.id ? b : undefined;
+    };
     /** What `f` gives when these tests turn out so. Nothing found under an assumption is kept. */
-    const assuming = <T>(tests: Map<FlowNode, boolean>, f: () => T): T => {
-        const before = [assumed, pure, ctxMemo] as const;
-        [assumed, pure, ctxMemo] = [tests, new Map(), new Map()];
+    const assuming = <T>(tests: Map<FlowNode, boolean>, f: () => T, vars = following): T => {
+        const before = [assumed, pure, ctxMemo, following] as const;
+        [assumed, pure, ctxMemo, following] = [tests, new Map(), new Map(), vars];
         try {
             return f();
         } finally {
-            [assumed, pure, ctxMemo] = before;
+            [assumed, pure, ctxMemo, following] = before;
         }
     };
     const guardsMemo = new Map<FlowNode, Map<FlowNode, Set<FlowNode>>>(); // function -> test -> variables set under it
@@ -834,6 +843,10 @@ export const makeResolver = (g: FlowGraph) => {
             if (a === stop) return stop;
             const b = holds(r, e);
             return b === stop ? stop : a === undefined ? a : b;
+        }
+        if (t.type === "ConditionalExpression") {
+            const x = holds(kid(t, "test"), e);
+            return x === undefined ? x : holds(kid(t, x ? "consequent" : "alternate"), e);
         }
         // `isEmpty(id) || (url += "/" + id)`: a one-expression predicate of the app's
         if (t.type === "CallExpression") {
@@ -916,8 +929,8 @@ export const makeResolver = (g: FlowGraph) => {
     };
 
     /** Whether `n` is in a loop or a switch case: it runs any number of times. Not the generator runtime's `for (;;) switch`. */
-    const repeats = (n: FlowNode): boolean => {
-        for (let x = n; x.parent && !isFn(x.parent); x = x.parent) {
+    const repeats = (n: FlowNode, top?: FlowNode): boolean => {
+        for (let x = n; x.parent && x.parent !== top && !isFn(x.parent); x = x.parent) {
             const p = x.parent;
             if (
                 /^(?:For(?:In|Of)|While|DoWhile)Statement$/.test(p.type) ||
@@ -943,8 +956,8 @@ export const makeResolver = (g: FlowGraph) => {
      * What a variable built up in steps (`u += x`, `u = f(u)`) or set under a test that is being tried holds where `n`
      * reads it: the writes before `n`, last first, up to one that surely ran. `u = "/a"; if (id) u += "/" + id; u += ".json"` is `/a.json` or `/a/<id>.json`, never `/a`.
      */
-    const builtUp = (n: FlowNode, e?: Env): Val[] | undefined => {
-        const d = n.decl;
+    const builtUp = (n: FlowNode, e?: Env, d = n.decl, end = n.start): Val[] | undefined => {
+        const inLoop = boundTo(d, e);
         const ws = (d && varWrites.get(d)) ?? [];
         const param = d?.key === "params"; // `path = "/v2/" + path` is no longer what was passed
         if (
@@ -971,23 +984,48 @@ export const makeResolver = (g: FlowGraph) => {
         };
         let floor = 0;
         const replaced: FlowNode[] = []; // `if (a) { t = f(t); t = g(t); }`: when the block ran, its last write counts
-        for (const w of ws.filter((x) => x.end <= n.start).sort((a, b) => b.start - a.start)) {
+        // by where they end: `s = (s = f(s)) || g()` finishes with the outer one
+        const before = ws.filter((x) => x.end <= end && (!inLoop || within(x, inLoop.loop)));
+        for (const w of before.sort((a, b) => b.end - a.end || a.start - b.start)) {
             if (w.end <= floor) return uniqBy(out);
             if (replaced.some((b) => within(w, b))) continue;
             const ran = runs(w, e, n);
             if (ran === false) continue;
-            if (ran === undefined && !repeats(w)) {
+            const again = repeats(w, inLoop?.loop);
+            const all = again && !inLoop ? folded(w, n, d, e) : undefined;
+            if (all) return uniqBy([...out, ...all]);
+            if (ran === undefined && !again) {
                 floor = Math.max(floor, branches(w)?.start ?? 0);
                 let block = w;
                 while (block.parent && !isFn(block.parent) && !guardOf(block)) block = block.parent;
                 replaced.push(block);
             }
             out.push(...ev(w, e));
-            if (ran && !repeats(w)) return uniqBy(out);
+            if (ran && !again) return uniqBy(out);
         }
         if (floor) return uniqBy(out);
-        out.push(...(param ? evalDecl(d, e, true) : ev(kid(d.parent, "init"), e)));
+        out.push(...(inLoop?.vs ?? (param ? evalDecl(d, e, true) : ev(kid(d.parent, "init"), e))));
         return out.length ? uniqBy(out) : undefined;
+    };
+    /** `for (const x of xs) u = join(u, x)` over a known list: `u` after the loop around its write `w`, item by item. */
+    const folded = (w: FlowNode, n: FlowNode, d: FlowNode, e?: Env): Val[] | undefined => {
+        let loop: FlowNode | undefined;
+        for (let x = w.parent; x && !isFn(x) && !within(n, x); x = x.parent)
+            if (/^(?:For|While|DoWhile)/.test(x.type)) loop = x;
+        const body = loop?.type === "ForOfStatement" ? kid(loop, "body") : undefined;
+        const left = kid(loop, "left");
+        const item = left?.type === "VariableDeclaration" ? kid(kids(left, "declarations")[0], "id") : undefined;
+        if (!loop || !body || item?.type !== "Identifier") return undefined;
+        const xs = ev(kid(loop, "right"), e);
+        const items = xs.length === 1 && xs[0].k === "list" ? xs[0].items : undefined;
+        if (!items || items.length > 8) return undefined; // shortcut: rest parameters and what's made from them, extend to array literals when seen
+        let now = builtUp(loop, e, d);
+        for (const vs of items) {
+            if (!now) break;
+            const vars = new Map(following).set(d, { vs: now, loop, e }).set(item, { vs, loop, e });
+            now = assuming(assumed, () => builtUp(loop, e, d, body.end), vars);
+        }
+        return now;
     };
 
     // ---- properties ------------------------------------------------------------------------------------------------
@@ -1560,7 +1598,7 @@ export const makeResolver = (g: FlowGraph) => {
     const joinUrl = (path: string, base: string): string => {
         if (/^(?:(?:[a-z][\w+.-]*:)?\/\/|\uE000[^\uE001\uE002]*\.origin(?:\uE002\d+)?\uE001)/i.test(path) || !base)
             return path;
-        const origin = /^((?:[a-z][\w+.-]*:)?\/\/[^/]*|\uE000[^\uE001]*\uE001)/i.exec(base)?.[0] ?? "";
+        const origin = splitUrl(base)[0];
         if (path.startsWith("/")) return origin + path;
         if (origin && path.startsWith(origin)) return path; // resolved against this base before
         // may be absolute itself, more likely so with the page as its base
@@ -1607,7 +1645,9 @@ export const makeResolver = (g: FlowGraph) => {
         const [, whole, label, owner = ""] = /^(\uE000([^\uE001\uE002]*)(\uE002\d+)?\uE001)$/.exec(href) ?? [];
         if (whole) return [whole, `\uE000${label}.pathname${owner}\uE001`]; // all of it is unknown
         const [, origin = "", rest = ""] =
-            /^((?:[a-z][\w+.-]*:)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001(?=[/\uE000]))?([\s\S]*)$/i.exec(href) ?? [];
+            /^((?:[a-z][\w+.-]*:|\uE000[^\uE001\uE002]*protocol(?:\uE002\d+)?\uE001:?)?\/\/[^/?#]*|\uE000[^\uE001]*\uE001(?=[/\uE000]))?([\s\S]*)$/i.exec(
+                href
+            ) ?? [];
         return [origin, rest];
     };
     const urlRecord = (href: string, node: FlowNode, env?: Env): Val => {
@@ -1720,6 +1760,26 @@ export const makeResolver = (g: FlowGraph) => {
     const literalString = (vs: Val[]): string | undefined =>
         vs.length === 1 && vs[0].k === "str" && !vs[0].s.includes(OPEN) ? vs[0].s : undefined;
 
+    /** The ending that a test around `x.slice(0, -1)` asks of `x`: `x.endsWith("/") ? …`, `x[x.length - 1] === "/" && …`. */
+    const endingOf = (n: FlowNode): string | undefined => {
+        const d = kid(kid(n, "callee"), "object")?.decl;
+        for (let x = n; d && x.parent && !isFn(x.parent); x = x.parent) {
+            const t = x.key === "alternate" || x.parent.operator === "||" ? undefined : guardOf(x);
+            const f = t?.type === "CallExpression" ? kid(t, "callee") : undefined;
+            if (f && kid(f, "object")?.decl === d && keyName(f) === "endsWith")
+                return literalString(ev(kids(t, "arguments")[0]));
+            const [l, r] = t && /^===?$/.test(t.operator ?? "") ? [kid(t, "left"), kid(t, "right")] : [];
+            const [ch, at] = l?.type === "StringLiteral" ? [l, r] : [r, l];
+            if (
+                ch?.type === "StringLiteral" &&
+                at?.type === "MemberExpression" &&
+                at.computed &&
+                kid(at, "object")?.decl === d
+            )
+                return ch.value ?? undefined;
+        }
+        return undefined;
+    };
     /** Methods of strings and arrays, and Object/JSON/Array statics. Undefined when `key` isn't modelled for `recv`. */
     const builtin = (n: FlowNode, recv: Val, key: string, args: FlowNode[], e?: Env): Val[] | undefined => {
         const a = (i: number) => ev(args[i], e);
@@ -1852,8 +1912,9 @@ export const makeResolver = (g: FlowGraph) => {
                 case "replace":
                 case "replaceAll": {
                     const to = args[1] && !isFn(args[1]) ? texts(a(1)) : [];
-                    const from =
-                        args[0]?.type === "RegExpLiteral" ? regex(args[0]) : args[0] ? literalString(a(0)) : undefined;
+                    const init = args[0]?.decl && !varWrites.has(args[0].decl) && kid(args[0].decl.parent, "init");
+                    const re = [args[0], init || undefined].find((x) => x?.type === "RegExpLiteral");
+                    const from = re ? regex(re) : args[0] ? literalString(a(0)) : undefined;
                     // format("/push/%s", name)
                     if (from instanceof RegExp && isFn(args[1]))
                         return [str(s.replace(from, (m) => (/^(?:%[a-z]|\{\d*\})$/.test(m) ? hole("var arg") : m)))];
@@ -1898,6 +1959,9 @@ export const makeResolver = (g: FlowGraph) => {
                     const ns = args.map((_, i) => a(i)[0]);
                     // `(id + ".md").slice(0, -3)`: of the text at each end only what is known can be cut
                     const [from, to] = ns.map((x) => (x?.k === "num" ? x.n : NaN));
+                    // `x.endsWith("/") ? x.slice(0, -1) : x` doesn't cut a text that ends otherwise
+                    const ending = from === 0 && to < 0 ? endingOf(n) : undefined;
+                    if (ending?.length === -to && !s.slice(to).includes("\uE001") && !s.endsWith(ending)) return [];
                     if (!known && key === "slice" && from >= 0 && from <= s.indexOf(OPEN) && (!args[1] || to < 0)) {
                         const keep = s.lastIndexOf("\uE001") + 1;
                         return [str(s.slice(from, args[1] ? Math.max(keep, s.length + to) : undefined))];
@@ -2212,7 +2276,8 @@ export const makeResolver = (g: FlowGraph) => {
                 return evalCall(n, e);
             case "Identifier": {
                 if (n.decl) {
-                    const vs = builtUp(n, e) ?? (n.from.length ? evAll(n.from, e) : ev(n.decl, e));
+                    const vs =
+                        builtUp(n, e) ?? boundTo(n.decl, e)?.vs ?? (n.from.length ? evAll(n.from, e) : ev(n.decl, e));
                     const more = (copiedInto.get(n.decl) ?? []).filter((c) => c.loop.end <= n.start);
                     return more.length ? [{ k: "merge", layers: [vs, evAll(more.map((c) => c.src), e)] }] : vs; // prettier-ignore
                 }

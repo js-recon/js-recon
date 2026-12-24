@@ -47,7 +47,7 @@ const VERBS = ["get", "post", "put", "patch", "delete", "head", "options"];
 const HOLE = /\[[^\][]*\]/g;
 // `location.origin` and friends: the page's own origin, so the rest is a same-origin path.
 const SAME_ORIGIN =
-    /^\[MemberExpression -> (?:\w+\.)?location\.origin\]|^\[MemberExpression -> (?:\w+\.)?location\.protocol\]\/\/\[MemberExpression -> (?:\w+\.)?location\.host(?:name)?\]/;
+    /^\[MemberExpression -> (?:\w+\.)?location\.origin\]|^\[MemberExpression -> (?:\w+\.)?location\.protocol\]\/\/\[MemberExpression -> (?:\w+\.)?location\.host(?:name)?\](?::?\[MemberExpression -> (?:\w+\.)?location\.port\])?/;
 
 /**
  * `raw` as an endpoint URL, or undefined when it isn't one. `lead` says how sure the call itself is a request: "known"
