@@ -169,6 +169,7 @@ describe("generateOpenapiV3Spec", () => {
         expect(op("GET", '{"q":"x"}')).toEqual([false, true]);
         expect(op("HEAD", "[var e]")).toEqual([false, false]);
         expect(op("[var m]", '{"q":"x"}')).toEqual([true, false]);
+        expect(op("[var m]", "[var e]")).toEqual([false, false]);
     });
 
     it("types a value that wasn't resolved by the conversion that made it", () => {
