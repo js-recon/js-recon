@@ -633,6 +633,31 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET https://h.example/runs/[var id]", "GET https://h.example/runs/batch"]);
     });
 
+    it("decides startsWith, endsWith and includes from the known part of a text", () => {
+        expect(
+            reqs(`
+            function send(u) { return fetch(u.startsWith("http") ? u : "/api" + (u.startsWith("/") ? u : "/" + u)); }
+            send("https://h.example/a"); send("/b"); send("c"); send(\`/d/\${id}\`);
+            function file(p) { return fetch(p.endsWith(".json") ? p : p + (p.includes("?") ? "&" : "?") + "f=json"); } file("/e.json"); file("/f?a=1"); file("/g");`)
+        ).toEqual([
+            "GET /api/b",
+            "GET /api/c",
+            "GET /api/d/[var id]",
+            "GET /e.json",
+            "GET /f?a=1&f=json",
+            "GET /g?f=json",
+            "GET https://h.example/a",
+        ]);
+    });
+
+    it("doesn't take a navigation described as {url, type} for a request", () => {
+        expect(
+            reqs(`
+            function go(u, t) { return begin({ url: u, type: t, delta: 1 }); } go("/admin/x", "enter"); go("/admin/y", kind);
+            function ask(u, t) { return lib({ url: u, type: t, success: done }); } ask("/api/x", "POST");`)
+        ).toEqual(["POST /api/x"]);
+    });
+
     it("applies writes to the pathname and search of a URL", () => {
         expect(
             reqs(`

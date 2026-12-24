@@ -737,6 +737,30 @@ export const makeResolver = (g: FlowGraph) => {
             deciding.set(t, busy);
         }
     };
+    /** `s.startsWith("x")`, `s.endsWith("x")` and `s.includes("x")` of a text whose part in question is known. */
+    const holdsText = (c: FlowNode, e?: Env): boolean | undefined => {
+        const f = kid(c, "callee");
+        const how = f?.type === "MemberExpression" ? keyName(f) : undefined;
+        const [arg, more] = kids(c, "arguments");
+        if (!/^(?:startsWith|endsWith|includes)$/.test(how ?? "") || arg?.type !== "StringLiteral" || more)
+            return undefined;
+        const x = arg.value!;
+        const vs = passed(kid(f, "object"), e);
+        if (!vs?.length || vs.some((v) => v.k !== "str")) return undefined;
+        return agree(
+            vs.map((v) => {
+                const parts = textOf(v).replace(HOLES, OPEN).split(OPEN);
+                const [head, tail] = [parts[0], parts[parts.length - 1]];
+                if (parts.length > 1 && how === "includes") return parts.some((p) => p.includes(x)) || undefined;
+                if (how === "includes") return head.includes(x);
+                const part = how === "startsWith" ? head : tail;
+                // `/d/${id}` can't start with "http"
+                if (parts.length > 1 && part.length < x.length)
+                    return (how === "startsWith" ? x.startsWith(part) : x.endsWith(part)) ? undefined : false;
+                return how === "startsWith" ? part.startsWith(x) : part.endsWith(x);
+            })
+        );
+    };
     const decide = (t: FlowNode, e?: Env): boolean | undefined => {
         const [l, r] = [kid(t, "left"), kid(t, "right")];
         if (t.type === "UnaryExpression" && t.operator === "!") {
@@ -752,6 +776,8 @@ export const makeResolver = (g: FlowGraph) => {
         }
         // `isEmpty(id) || (url += "/" + id)`: a one-expression predicate of the app's
         if (t.type === "CallExpression") {
+            const known = holdsText(t, e);
+            if (known !== undefined) return known;
             const fs = asks < 3 ? ev(kid(t, "callee"), e).filter((v) => v.k === "fn") : [];
             const f = fs.length === 1 && fs[0].k === "fn" ? fs[0] : undefined;
             const rs = f ? returnsOf(f.node) : [];

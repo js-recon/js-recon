@@ -551,8 +551,14 @@ export const resolveApiCalls = (g: FlowGraph): ApiCall[] => {
         const at = (k: string) => ps.find((p) => p.type === "ObjectProperty" && keyName(p) === k);
         if (!at("url") || ["ok", "status", "statusText"].some(at)) return false; // a response
         if (["headers", "data", "body"].some(at)) return true;
+        // `{url, type}` is a request in jQuery's options only; SvelteKit describes a navigation that way
+        const ajax = ["success", "error", "complete", "dataType", "contentType"].some(at);
         return ["method", "type"].some(
-            (k) => at(k) && texts(ev(kid(at(k), "value"))).some((t) => VERB.test(t) || t.startsWith("\uE000"))
+            (k) =>
+                at(k) &&
+                texts(ev(kid(at(k), "value"))).some(
+                    (t) => VERB.test(t) || ((k === "method" || ajax) && t.startsWith("\uE000"))
+                )
         );
     };
     for (const o of g.ofType("ObjectExpression")) {
