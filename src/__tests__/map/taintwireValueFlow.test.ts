@@ -726,10 +726,12 @@ describe("taintwire request hosts and ids", () => {
         expect(
             reqs(`
             const hub = (b) => { const o = new URL(b); return o.pathname.endsWith("/") ? (o.pathname += "negotiate") : (o.pathname += "/negotiate"), o.toString(); }; fetch(hub(c.url), { method: "POST" });
-            const send = (e) => { let t = new URL(e); return "" === t.pathname || "/" === t.pathname ? (t.pathname = "/api/send") : (t.pathname = t.pathname + "/api/send"), t.href; }; fetch(send(c.end)); fetch(send("https://h.example/"));`)
+            const send = (e) => { let t = new URL(e); return "" === t.pathname || "/" === t.pathname ? (t.pathname = "/api/send") : (t.pathname = t.pathname + "/api/send"), t.href; }; fetch(send(c.end)); fetch(send("https://h.example/"));
+            const voices = (b, own) => { const u = new URL(b), e = "/voices/list"; if (own) { u.pathname = "/ws/v1"; } else u.pathname = e; return u.toString(); }; fetch(voices("https://v.example/", c.own));`)
         ).toEqual([
             "GET [MemberExpression -> c.end][MemberExpression -> c.end.pathname]/api/send",
             "GET https://h.example/api/send",
+            "GET https://v.example/voices/list",
             "POST [MemberExpression -> c.url][MemberExpression -> c.url.pathname]/negotiate",
         ]);
     });

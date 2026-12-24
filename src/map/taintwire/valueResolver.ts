@@ -1693,12 +1693,15 @@ export const makeResolver = (g: FlowGraph) => {
             return (to.s === path) === t!.operator!.startsWith("=");
         };
         for (const part of ["protocol", "pathname", "search"] as const) {
-            const done: FlowNode[] = [];
+            const done: [FlowNode, string][] = []; // a write and the URL before it
             for (const x of uses) {
                 const w = x.key === "object" && keyName(x.parent!) === part ? x.parent! : undefined;
                 const a = w?.key === "left" && /^\+?=$/.test(w.parent?.operator ?? "") ? w.parent! : undefined;
-                // `c ? (u.pathname = "/a") : (u.pathname += "/b")`: only one of them runs
-                if (!a || !url.node || done.some((b) => runs(a, e, b) === false)) continue;
+                if (!a || !url.node) continue;
+                // `c ? (u.pathname = "/a") : (u.pathname += "/b")`: only one of them runs, taken to be the last
+                const other = done.find(([b]) => runs(a, e, b) === false && runs(b, e, a) === false);
+                const already = href;
+                if (other) href = other[1];
                 const old = pathOf(splitUrl(href)[1]);
                 const tests = new Map(assumed);
                 for (let y = a; y.parent && !isFn(y.parent); y = y.parent) {
@@ -1712,8 +1715,11 @@ export const makeResolver = (g: FlowGraph) => {
                 else pathNow.set(url.node, outer);
                 // `u = new URL(r); u.pathname = r.pathname + ".json"`: of all that `r` can be, the one this URL is
                 const to = tos.find((t) => old.length > 1 && t.includes(old.replace(/\/$/, ""))) ?? tos[0];
-                if (to === undefined) continue;
-                done.push(a);
+                if (to === undefined) {
+                    href = already;
+                    continue;
+                }
+                done.push([a, href]);
                 if (part === "protocol") {
                     if (/^https?:?$/.test(to)) href = href.replace(/^[a-z][\w+.-]*:/i, to.replace(/:?$/, ":"));
                     continue;
