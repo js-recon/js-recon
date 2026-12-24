@@ -417,6 +417,39 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /notes/[MemberExpression -> n.id]/pin", "GET /orgs/7"]);
     });
 
+    it("takes them for a parameter through a handler too", () => {
+        expect(
+            reqs(`const notes = [{ id: 1 }, { id: 2 }]; const pin = async (n) => { await fetch(\`/notes/\${n}/pin\`); };
+                notes.map((x) => h("li", { onClick: () => pin(x.id) }));`)
+        ).toEqual(["GET /notes/[var n]/pin"]);
+    });
+
+    it("follows a request function handed to a helper, each with its own calls", () => {
+        expect(
+            reqs(`const call = (send, method, path) => send("/v1" + path, { method });
+                const api = (u, o) => fetch("https://api.example.com" + u, o);
+                const files = (u, o) => fetch("https://files.example.com" + u, o);
+                call(api, "DELETE", "/users/1"); call(files, "PUT", "/upload");`)
+        ).toEqual(["DELETE https://api.example.com/v1/users/1", "PUT https://files.example.com/v1/upload"]);
+    });
+
+    it("reads .value of refs, not of elements found by name", () => {
+        expect(
+            reqs(`fetch("/a/" + ref("x").value); fetch("/b/" + vue.ref("y").value);
+                fetch("/c/" + form.querySelector("#email").value);`)
+        ).toEqual(["GET /a/x", "GET /b/y", "GET /c/[MemberExpression -> form.querySelector().value]"]);
+    });
+
+    it("splits a URL that isn't fully known", () => {
+        expect(
+            reqs(`const send = (url, method) => {
+                    const [path, query] = url.split("?");
+                    return fetch("/api" + path, { method });
+                };
+                send("/checks/" + e.id + "?all=1", "DELETE"); send("/checks?all=1", "GET");`)
+        ).toEqual(["DELETE /api/checks/[MemberExpression -> e.id]", "GET /api/checks"]);
+    });
+
     it("finds the preload requests of Sapper pages", () => {
         expect(reqs("async function preload({ params: p }) { return this.fetch(`blog/${p.slug}.json`); }")).toEqual([
             "GET blog/[MemberExpression -> p.slug].json",

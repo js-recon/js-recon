@@ -84,6 +84,7 @@ const ELEMENT_CB = /^(?:forEach|map|filter|flatMap|find|findIndex|findLast|findL
 // String methods that keep what they're called on, when the result can't be computed.
 const PASS_THROUGH =
     /^(?:slice|substring|substr|trim|trimStart|trimEnd|toLowerCase|toUpperCase|toString|valueOf|normalize|replace|replaceAll|toLocaleLowerCase|toLocaleUpperCase|toLocaleString|bind|filter|sort|reverse|flat|values|toJSON|freeze|flush|then|catch|finally|unref)$/;
+const SIGNAL = /^(?:shallow|custom|to|use)?(?:ref|signal|computed|state|observable)$/i;
 const ENCODERS = new Set(["encodeURIComponent", "encodeURI", "decodeURIComponent", "decodeURI", "unescape", "String"]);
 const GLOBAL_OBJECTS = new Set(["window", "self", "globalThis", "top", "parent", "global"]);
 const CLIENT_KEYS = ["baseURL", "baseUrl", "prefixUrl", "timeout", "headers", "withCredentials", "paramsSerializer"];
@@ -218,6 +219,8 @@ export interface CallSite {
     args: FlowNode[];
     /** The call forwards the arguments of the function it's in (`f.apply(this, arguments)`). */
     self?: FlowNode;
+    /** The call is of parameter `idx` of `fn`, which holds `value` when the callers of `fn` pass it. */
+    given?: { fn: FlowNode; idx: number; value: FlowNode };
 }
 
 export const makeResolver = (g: FlowGraph) => {
@@ -868,8 +871,10 @@ export const makeResolver = (g: FlowGraph) => {
                         return uniqBy(set.flatMap((w) => ev(w.rhs)));
                     return [{ k: "unk", label: `MemberExpression -> ${v.glob}.${key}`, glob: path }];
                 }
-                // `.value` of a signal/ref made by a call that isn't resolved: `ref(x).value`, `computed(() => x).value`
-                if (key === "value" && v.call) {
+                // `.value` of a signal/ref made by a call that isn't resolved: `ref(x).value`, `computed(() => x).value`,
+                // but not of something looked up by name: `form.querySelector("#email").value`
+                const by = v.call && kid(v.call, "callee");
+                if (key === "value" && v.call && (by?.type !== "MemberExpression" || SIGNAL.test(keyName(by) ?? ""))) {
                     const a = kids(v.call, "arguments")[0];
                     if (a) {
                         const vs = isFn(a) ? returnsOf(a).flatMap((r) => ev(r, v.env)) : ev(a, v.env);
@@ -1455,9 +1460,15 @@ export const makeResolver = (g: FlowGraph) => {
                 }
                 case "split": {
                     const sep = args[0] && literalString(a(0));
-                    return known && sep !== undefined
-                        ? [{ k: "list", items: s.split(sep).map((x) => [str(x)]) }]
-                        : [recv];
+                    if (sep === undefined || (!known && (!sep || !s.replace(HOLES, "")))) return [recv];
+                    // `/users/${id}?x=1`.split("?"): what isn't known is taken not to have the separator
+                    const items = [""];
+                    for (const p of s.split(/(\uE000[^\uE001]*\uE001)/)) {
+                        const [first, ...rest] = p.startsWith(OPEN) ? [p] : p.split(sep);
+                        items[items.length - 1] += first;
+                        items.push(...rest);
+                    }
+                    return [{ k: "list", items: (sep ? items : s.split(sep)).map((x) => [str(x)]) }];
                 }
                 case "toLowerCase":
                 case "toUpperCase":
@@ -1824,7 +1835,7 @@ export const makeResolver = (g: FlowGraph) => {
         if (n.type === "StringLiteral") return { vs: strings(n, e) };
         const vs = strings(n, e);
         // `/notes/${note.id}` over sample data: the ids are examples, not endpoints
-        const ids = vs.length > 1 && vs.every((x) => /^\d+$/.test(x)) && n.type === "MemberExpression";
+        const ids = vs.length > 1 && vs.every((x) => /^\d+$/.test(x)) && /^(?:Member|Identifier)/.test(n.type);
         return { vs: ids ? [textOf(unknown(n, e))] : vs, n };
     };
 
@@ -1953,6 +1964,22 @@ export const makeResolver = (g: FlowGraph) => {
         const pulled = name ? (pulledCalls.get(name) ?? []) : [];
         for (const c of pulled.length <= 600 ? pulled : [])
             if (!out.has(c) && ev(kid(c, "callee")).some((v) => v.k === "fn" && v.node === fn)) site(c, callArgs(c));
+        // handed to a function that calls it: `send(fetcher, url)`
+        const handed = (n: FlowNode, hops: number): void => {
+            for (const x of reached(n)) {
+                if (x.key !== "arguments" || x.parent?.type !== "CallExpression") continue;
+                for (const f of x.parent.callees) {
+                    const p = kids(f, "params")[x.idx];
+                    const param = p?.type === "AssignmentPattern" ? kid(p, "left") : p;
+                    if (param?.type !== "Identifier") continue;
+                    for (const u of reached(param))
+                        if (u.key === "callee" && u.parent?.type === "CallExpression")
+                            site(u.parent, callArgs(u.parent), { given: { fn: f, idx: x.idx, value: fn } });
+                    if (hops < 3) handed(param, hops + 1);
+                }
+            }
+        };
+        if (!out.size) handed(fn, 0);
         const list = [...out.values()];
         siteMemo.set(fn, list);
         return list;
@@ -2034,7 +2061,12 @@ export const makeResolver = (g: FlowGraph) => {
         depth = 5,
         site?: FlowNode
     ): void => {
-        type Ctx = { binds: Map<FlowNode, Env>; via: FlowNode[] };
+        type Given = NonNullable<CallSite["given"]>;
+        type Ctx = { binds: Map<FlowNode, Env>; via: FlowNode[]; given?: Given[] };
+        const passes = (s: CallSite, { idx, value }: Given): boolean => {
+            const fns = s.args[idx] ? ev(s.args[idx]).filter((v) => v.k === "fn") : [];
+            return !fns.length || fns.some((v) => "node" in v && v.node === value);
+        };
         const todo: Ctx[] = [{ binds: new Map(), via: [] }];
         const start = total;
         let runs = 0;
@@ -2060,7 +2092,10 @@ export const makeResolver = (g: FlowGraph) => {
                     binds = new Map();
                     ctxMemo = new Map();
                     const sites = callersOf(fn).filter(
-                        (s) => !ctx.via.includes(s.call) && (!isCtor(fn) || sameLine(s.call, ctx.via))
+                        (s) =>
+                            !ctx.via.includes(s.call) &&
+                            (!isCtor(fn) || sameLine(s.call, ctx.via)) &&
+                            (ctx.given ?? []).every((x) => x.fn !== fn || passes(s, x))
                     );
                     if (sites.length) {
                         next = { fn, sites };
@@ -2078,7 +2113,8 @@ export const makeResolver = (g: FlowGraph) => {
                     if (++runs > MAX_CONTEXTS) break;
                     const b = new Map(ctx.binds).set(next.fn, bound(next.fn, s));
                     for (let x = up; x; x = x.up) if (!b.has(x.fn)) b.set(x.fn, x);
-                    todo.push({ binds: b, via: [...ctx.via, s.call] });
+                    const given = s.given ? [...(ctx.given ?? []), s.given] : ctx.given;
+                    todo.push({ binds: b, via: [...ctx.via, s.call], given });
                 }
         }
         if (enough()) partial++;
