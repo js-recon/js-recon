@@ -642,7 +642,7 @@ export const getGraphqlEnabled = (): boolean => {
 };
 
 // taintwire Resolution Configuration
-/** Whether `map` resolves API calls with taintwire (Cypher over the AST graph) instead of the legacy Babel resolvers */
+/** Whether `map` resolves API calls with taintwire (value flow over a graph of the whole app) instead of the legacy Babel resolvers */
 export let mapTaintwire = false;
 
 export const setMapTaintwire = (value: boolean): void => {

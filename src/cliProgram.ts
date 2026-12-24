@@ -513,7 +513,7 @@ export function buildProgram(): Command {
         .option("--ngql", "Alias for --no-graphql")
         .option(
             "--map-taintwire",
-            "Resolve API calls in the map step with taintwire (Cypher queries over the AST graph) instead of the legacy Babel resolvers",
+            "Resolve API calls in the map step with taintwire (value flow over a graph of the whole app) instead of the legacy Babel resolvers",
             false
         )
         .option(
@@ -881,7 +881,7 @@ export function buildProgram(): Command {
         .option("--ngql", "Alias for --no-graphql")
         .option(
             "--map-taintwire",
-            "Resolve API calls in the map step with taintwire (Cypher queries over the AST graph) instead of the legacy Babel resolvers",
+            "Resolve API calls in the map step with taintwire (value flow over a graph of the whole app) instead of the legacy Babel resolvers",
             false
         )
         .option(
