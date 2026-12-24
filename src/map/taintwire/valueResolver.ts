@@ -62,7 +62,7 @@ export type Val =
     | { k: "list"; items: Val[][] }
     | { k: "rec"; props: Map<string, Val[]>; node?: FlowNode; env?: Env }
     /** Spread / Object.assign: later layers win. */
-    | { k: "merge"; layers: Val[][] }
+    | { k: "merge"; layers: Val[][]; omit?: Set<string> }
     /** JSON.stringify(of). */
     | { k: "json"; of: Val[] }
     /** An HTTP client instance: `axios.create(config)` and lookalikes. */
@@ -178,6 +178,16 @@ export const textOf = (v: Val): string => {
             return hole("var value");
     }
 };
+
+/** What `typeof` gives, where the kind of value is certain. */
+const typeName = (v: Val): string | undefined =>
+    v.k === "nil" ? "undefined"
+    : v.k === "num" ? "number"
+    : v.k === "bool" ? "boolean"
+    : v.k === "str" ? (v.s.startsWith(OPEN) ? undefined : "string")
+    : v.k === "fn" || v.k === "cls" ? "function"
+    : /^(?:obj|arr|rec|list|merge)$/.test(v.k) ? "object"
+    : undefined; // prettier-ignore
 
 const cross = (parts: string[][]): Val[] => {
     let acc = [""];
@@ -635,6 +645,10 @@ export const makeResolver = (g: FlowGraph) => {
         }
         const fixed = constant(n);
         if (fixed) return [fixed];
+        if (n.type === "UnaryExpression" && n.operator === "typeof") {
+            const ts = passed(kid(n, "argument"), e, depth + 1)?.map(typeName);
+            return ts && !ts.includes(undefined) ? ts.map((t) => str(t!)) : undefined;
+        }
         if (n.type !== "Identifier" || !n.decl) return undefined;
         const slot = slotOf(n.decl);
         const dflt = defaultOf(n.decl)[0];
@@ -644,12 +658,16 @@ export const makeResolver = (g: FlowGraph) => {
             // reassigned or rest: more than what was passed
             if (slot.rest || varWrites.has(n.decl)) return undefined;
             const vs = orDefault(from(fn, slot.root.idx), whole);
-            return slot.steps.length ? orDefault(walk(vs, slot.steps), dflt) : vs;
+            const got = slot.steps.length ? orDefault(walk(vs, slot.steps), dflt) : vs;
+            return got && slot.omit ? without(got, slot.omit) : got;
         }
         // const { req = {} } = opts
         const at = slot?.root.parent;
-        if (slot?.steps.length && !slot.rest && at?.type === "VariableDeclarator" && !varWrites.has(n.decl))
-            return orDefault(walk(passed(kid(at, "init"), e, depth + 1), slot.steps), dflt);
+        if (slot && (slot.steps.length || slot.omit) && at?.type === "VariableDeclarator") {
+            if (slot.rest || varWrites.has(n.decl)) return undefined;
+            const got = orDefault(walk(passed(kid(at, "init"), e, depth + 1), slot.steps), dflt);
+            return got && slot.omit ? without(got, slot.omit) : got;
+        }
         return n.decl.from.length === 1 ? passed(n.decl.from[0], e, depth + 1) : undefined;
     };
     /** `v.key`, [NIL] when `v` surely has no such property, undefined when that isn't known. */
@@ -657,7 +675,11 @@ export const makeResolver = (g: FlowGraph) => {
         if (v.k === "nil") return [NIL];
         if (v.k === "str" && key === "length" && !v.s.includes(OPEN)) return [{ k: "num", n: v.s.length }];
         const got = prop(v, key);
-        return got.length ? got : v.k === "obj" || v.k === "rec" ? [NIL] : undefined;
+        if (got.length) return got;
+        const lacks = (x: Val): boolean =>
+            x.k === "rec" || x.k === "nil" || (x.k === "merge" && x.layers.flat().every(lacks)) ||
+            (x.k === "obj" && (v === x || !prop(x, key).length)); // prettier-ignore
+        return lacks(v) ? [NIL] : undefined;
     };
     const truthy = (v: Val): boolean | undefined =>
         v.k === "nil" ? false
@@ -881,6 +903,7 @@ export const makeResolver = (g: FlowGraph) => {
     /** What `v.key` may be; empty when `v` is known not to have it. */
     const prop = (v: Val, key: string, depth = 0, seen: Map<unknown, Val[]> = new Map()): Val[] => {
         if (depth > 12) return [];
+        if (v.k === "merge" && v.omit?.has(key)) return [NIL];
         if (stack === 0 && depth === 0) steps = 0;
         const nests =
             v.k === "merge" || (v.k === "obj" && kids(v.node, "properties").some((p) => p.type === "SpreadElement"));
@@ -965,8 +988,15 @@ export const makeResolver = (g: FlowGraph) => {
                 const m = own.length ? undefined : compiledMethod(v.node, key, 2);
                 return m ? [{ k: "fn", node: m }] : own;
             }
-            case "inst":
-                return v.cls ? field(v, key, depth) : [];
+            case "inst": {
+                const got = v.cls ? field(v, key, depth) : [];
+                if (key !== "value" || got.some((x) => x.k !== "nil" && x.k !== "unk")) return got;
+                // `new ComputedRefImpl(() => x).value`: what the getter it was made with gives
+                const by = v.node && kids(v.node, "arguments")[0];
+                const fns = by ? ev(by, v.env).filter((x) => x.k === "fn") : [];
+                const vs = fns.flatMap((f) => (f.k === "fn" ? apply(f, () => undefined, v.env) : []));
+                return vs.length ? vs : got;
+            }
             case "client":
                 return key === "defaults" ? v.config : [];
             case "unk": {
@@ -1140,19 +1170,22 @@ export const makeResolver = (g: FlowGraph) => {
         if (v.k === "rec") return [...v.props];
         if (v.k === "merge") {
             const m = new Map<string, Val[]>();
-            for (const l of v.layers) for (const x of l.slice(0, 1)) for (const [k, y] of entries(x, seen)) m.set(k, y);
+            for (const l of v.layers)
+                for (const x of l.slice(0, 1)) for (const [k, y] of entries(x, seen)) if (!v.omit?.has(k)) m.set(k, y);
             return [...m];
         }
         return [];
     };
 
     // ---- names -----------------------------------------------------------------------------------------------------
-    type Slot = { root: FlowNode; steps: string[]; rest: boolean };
+    /** `omit`: the names taken out before the rest in `const {a, b, ...d} = x`. */
+    type Slot = { root: FlowNode; steps: string[]; rest: boolean; omit?: Set<string> };
     /** Climbs from a declared name to the pattern's root (a declarator, assignment, parameter or for-of) and the path to it. */
     const slotOf = (d: FlowNode): Slot | undefined => {
         const steps: string[] = [];
         let n = d;
         let rest = false;
+        let omit: Set<string> | undefined;
         for (let i = 0; i < 24; i++) {
             const p = n.parent;
             if (!p) return undefined;
@@ -1162,19 +1195,26 @@ export const makeResolver = (g: FlowGraph) => {
                 const k = keyName(p);
                 if (k === undefined) return undefined;
                 steps.unshift(k);
-            } else if (p.type === "RestElement") rest = true;
-            else if (
+            } else if (p.type === "RestElement") {
+                if (p.parent?.type === "ObjectPattern")
+                    omit = new Set(kids(p.parent, "properties").flatMap((x) => keyName(x) ?? []));
+                else rest = true;
+            } else if (
                 p.type !== "ObjectPattern" &&
                 !(p.type === "AssignmentPattern" && n.key === "left") &&
                 p.type !== "TSParameterProperty"
             )
-                return { root: n, steps, rest };
+                return { root: n, steps, rest, omit };
             n = p;
         }
         return undefined;
     };
-    const project = (vs: Val[], steps: string[]): Val[] =>
-        steps.reduce<Val[]>((acc, s) => uniqBy(acc.flatMap((v) => prop(v, s))), vs);
+    const project = (from: Val[], { steps, omit }: Slot): Val[] => {
+        const vs = steps.reduce<Val[]>((acc, s) => uniqBy(acc.flatMap((v) => prop(v, s))), from);
+        return omit ? without(vs, omit) : vs;
+    };
+    const without = (vs: Val[], omit: Set<string>): Val[] =>
+        vs.map((v) => (v.k === "nil" || v.k === "unk" ? v : { k: "merge", layers: [[v]], omit }));
 
     /** The arguments a callback gets from the call it's passed to, where that's known without a caller. */
     const callbackArg = (fn: FlowNode, i: number, e?: Env): Val[] => {
@@ -1203,14 +1243,14 @@ export const makeResolver = (g: FlowGraph) => {
             const got = slot.rest && !slot.steps.length ? undefined : frame?.arg(root.idx);
             if (frame) {
                 if (got) {
-                    const vs = project(got, slot.steps);
+                    const vs = project(got, slot);
                     const sure = vs.filter((v) => v.k !== "nil");
                     if (sure.length) return sure;
                     // the caller's value is there but its property isn't known
                     if (got.some((v) => v.k === "unk") && !defaultOf(d).length) return [unknown(d, e, got)];
                 }
             } else {
-                const cb = project(callbackArg(at, root.idx, e), slot.steps);
+                const cb = project(callbackArg(at, root.idx, e), slot);
                 if (cb.length) return cb;
                 open.add(at);
                 out.push({ ...(unknown(d) as Val & { k: "unk" }), who: at });
@@ -1222,12 +1262,12 @@ export const makeResolver = (g: FlowGraph) => {
             const all = [...dflt, ...out];
             return all.length ? all : frame && (got ?? []).every((v) => v.k === "nil") ? [NIL] : [unknown(d, e, got)];
         }
-        if (slot?.steps.length && at) {
+        if (slot && (slot.steps.length || slot.omit) && at) {
             const init =
                 at.type === "VariableDeclarator" ? kid(at, "init")
                 : at.type === "AssignmentExpression" ? kid(at, "right")
                 : undefined; // prettier-ignore
-            if (init) out.push(...project(ev(init, e), slot.steps).filter((v) => v.k !== "nil"));
+            if (init) out.push(...project(ev(init, e), slot).filter((v) => v.k !== "nil"));
             if (!out.length) out.push(...defaultOf(d).flatMap((x) => ev(x, e)));
         }
         // for (const x of xs)
@@ -1236,7 +1276,7 @@ export const makeResolver = (g: FlowGraph) => {
             out.push(
                 ...project(
                     ev(kid(loop, "right"), e).flatMap((x) => elements(x)),
-                    slot.steps
+                    slot
                 )
             );
         // What was taken from the initializer has the arguments of the call in it (`[url, opts] = this.prepare(p, o)`), the
@@ -1443,6 +1483,10 @@ export const makeResolver = (g: FlowGraph) => {
         return qs.length ? href + (href.includes("?") ? "&" : "?") + [...new Set(qs)].join("&") : href;
     };
     const evalNew = (n: FlowNode, e?: Env): Val[] => {
+        // Vue's reactive(x): a proxy of `x` has what `x` has
+        const callee = kid(n, "callee");
+        if (callee?.type === "Identifier" && callee.name === "Proxy" && !callee.decl)
+            return ev(kids(n, "arguments")[0], e);
         const args = kids(n, "arguments");
         const out: Val[] = [];
         for (const c of ev(kid(n, "callee"), e)) {
@@ -1472,6 +1516,16 @@ export const makeResolver = (g: FlowGraph) => {
             switch (`${recv.glob}.${key}`) {
                 case "Object.assign":
                     return [{ k: "merge", layers: args.map((x) => (x.type === "SpreadElement" ? [] : ev(x, e))) }];
+                case "Object.defineProperty": {
+                    const name = literalString(a(1));
+                    const get = a(2).flatMap((d) => prop(d, "get"));
+                    const value = a(2)
+                        .flatMap((d) => prop(d, "value"))
+                        .concat(get.flatMap((f) => (f.k === "fn" ? apply(f, () => undefined, e) : [])));
+                    const own: Val[] =
+                        name && value.length ? [{ k: "rec", node: undefined, props: new Map([[name, value]]) }] : [];
+                    return [...a(0), ...own];
+                }
                 case "Object.freeze":
                 case "Object.seal":
                 case "Promise.resolve":
@@ -1989,6 +2043,7 @@ export const makeResolver = (g: FlowGraph) => {
      * useCallback(fn), asyncToGenerator(fn) or debounce(fn)), and `x.name()` for a function stored as `name`.
      */
     const callersOf = (fn: FlowNode): CallSite[] => {
+        getterCalls();
         if (siteMemo.has(fn)) return siteMemo.get(fn)!;
         siteMemo.set(fn, []);
         const out = new Map<FlowNode, CallSite>();
@@ -2069,7 +2124,9 @@ export const makeResolver = (g: FlowGraph) => {
                 }
             }
         };
-        visit(fn, 0);
+        // a declared function flows from its name: `function run() {...} return run;`
+        const self = (fn.type === "FunctionDeclaration" && kid(fn, "id")) || fn;
+        visit(self, 0);
 
         // stored as a property: `x.name(...)`
         const at = seat(fn);
@@ -2110,6 +2167,7 @@ export const makeResolver = (g: FlowGraph) => {
         const pulled = name ? (pulledCalls.get(name) ?? []) : [];
         for (const c of pulled.length <= 600 ? pulled : [])
             if (!out.has(c) && ev(kid(c, "callee")).some((v) => v.k === "fn" && v.node === fn)) site(c, callArgs(c));
+        for (const c of getterCalls().get(fn) ?? []) site(c, callArgs(c));
         // handed to a function that calls it: `send(fetcher, url)`
         const handed = (n: FlowNode, hops: number): void => {
             for (const x of reached(n)) {
@@ -2125,10 +2183,32 @@ export const makeResolver = (g: FlowGraph) => {
                 }
             }
         };
-        if (!out.size) handed(fn, 0);
+        if (!out.size) handed(self, 0);
         const list = [...out.values()];
         siteMemo.set(fn, list);
         return list;
+    };
+    let viaGetter: Map<FlowNode, FlowNode[]> | undefined;
+    /** Calls `x.name()` where `name` is a getter that hands out another property: `defineProperty(f, "name", {get: () => o.run})`. */
+    const getterCalls = (): Map<FlowNode, FlowNode[]> => {
+        if (viaGetter) return viaGetter;
+        viaGetter = new Map();
+        const names = new Set<string>();
+        for (const c of memberCalls.get("defineProperty") ?? []) {
+            const [, key, desc] = kids(c, "arguments");
+            if (key?.type !== "StringLiteral" || desc?.type !== "ObjectExpression") continue;
+            const get = kids(desc, "properties").find((p) => keyName(p) === "get");
+            const f = get?.type === "ObjectMethod" ? get : get && kid(get, "value");
+            if (f && isFn(f) && returnsOf(f).some((x) => x.type === "MemberExpression")) names.add(key.value!);
+        }
+        for (const name of names) {
+            const calls = memberCalls.get(name) ?? [];
+            for (const c of calls.length <= 600 ? calls : [])
+                for (const v of c.callees.length ? [] : ev(kid(c, "callee")))
+                    if (v.k === "fn") add(viaGetter, v.node, c);
+        }
+        siteMemo.clear(); // callers looked up while this was being filled
+        return viaGetter;
     };
     /** `{name: wrap(fn)}`: the property a wrapped function ends up in. */
     const wrapped = (fn: FlowNode): FlowNode | undefined => {

@@ -578,6 +578,38 @@ describe("taintwire request hosts and ids", () => {
         ).toEqual(["GET /css/free-shims.css", "GET /css/free.css"]);
     });
 
+    it("follows the rest of a destructured object", () => {
+        expect(
+            reqs(`
+            function send(url, opts) { const { silent, ...rest } = { ...opts }; return fetch(url, { signal, ...rest }); }
+            send("/a", { silent: true, method: "PUT" }); send("/b", {});
+            function only({ url, ...init }) { return fetch(url, init); }
+            only({ url: "/c", method: "DELETE" });`)
+        ).toEqual(["DELETE /c", "GET /b", "PUT /a"]);
+    });
+
+    it("follows a declared function that a factory returns, also through a getter", () => {
+        expect(
+            reqs(`
+            function make(base = {}) { function run(u, o) { const c = typeof base == "function" ? base(o) : base; return fetch(u, { ...c, ...o }); } return run; }
+            const go = make(); go("/a", { method: "PUT" }); go("/b", {});
+            function compiled(d) { return Object.defineProperty(function () { throw 1; }, "__make", { enumerable: false, get: () => d.make }); }
+            const kit = compiled({ make(e = {}) { function run(u, o) { return fetch(u, { ...e, ...o }); } return run; } }), use = kit.__make();
+            use("/c", { method: "POST" }); use("/d", {});`)
+        ).toEqual(["GET /b", "GET /d", "POST /c", "PUT /a"]);
+    });
+
+    it("reads .value of a computed ref through its getter", () => {
+        expect(
+            reqs(`
+            class Computed { constructor(f) { this.fn = f; this._value = void 0; } get value() { return refresh(this), this._value; } }
+            function refresh(c) { c._value = c.fn(c._value); }
+            function computed(f) { return new Computed(f); }
+            function use(url) { const u = computed(() => (typeof url == "function" ? url() : url)); return start(() => fetch(u.value)); }
+            use("/a"); use(() => "/b/" + id.value);`)
+        ).toEqual(["GET /a", "GET /b/[MemberExpression -> id.value]"]);
+    });
+
     it("keeps a request that the only known caller skips", () => {
         expect(
             reqs(`
