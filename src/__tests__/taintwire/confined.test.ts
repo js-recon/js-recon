@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { explain, suppression } from "../../taintwire/confined.js";
+import { explain, notes, suppression } from "../../taintwire/confined.js";
 import { sarifResult } from "../../taintwire/index.js";
 
 const guard = { id: "g", kind: "if", text: "must be true", file: "a.js", line: 2, col: 4 };
@@ -55,6 +55,18 @@ describe("explanation", () => {
     });
 });
 
+describe("notes", () => {
+    const noted = { ...query, note: "might stay on this site" };
+
+    it("lists each note once, and a note never suppresses", () => {
+        expect(notes({ interceptors: [guard], confinements: [noted, noted] })).toEqual({
+            notes: ["might stay on this site"],
+        });
+        expect(notes({ interceptors: [guard] })).toEqual({});
+        expect(suppression({ confinements: [noted] })).toEqual({ suppressed: false });
+    });
+});
+
 describe("sarifResult", () => {
     const finding = (confinements: object[]) => ({
         ruleId: "open_redirect_url",
@@ -83,6 +95,14 @@ describe("sarifResult", () => {
         // a confinement isn't a step of the code flow
         expect(r.codeFlows![0].threadFlows[0].locations).toHaveLength(3);
         expect(r).not.toHaveProperty("suppressions");
+    });
+
+    it("puts notes in the property bag and on their row, without a suppression", () => {
+        const r = sarifResult(finding([{ ...query, note: "might stay on this site" }]), "u", ["u"], ["u"]);
+        expect(r.properties.notes).toEqual(["might stay on this site"]);
+        expect(r.properties.confinements![0]).toMatchObject({ note: "might stay on this site" });
+        expect(r).not.toHaveProperty("suppressions");
+        expect(sarifResult(finding([query]), "u").properties).not.toHaveProperty("notes");
     });
 
     it("marks a suppressed result with SARIF's own suppressions, and keeps the barrier on its row", () => {

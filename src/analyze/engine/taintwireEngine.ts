@@ -4,7 +4,7 @@ import { Chunks } from "../../utility/interfaces.js";
 import { EngineInterceptor, EngineOutput } from "../helpers/outputHelper.js";
 import { GraphUnit, withLinkedUnits } from "../../map/taintwire/apiCalls.js";
 import { printMsg, MSG } from "../../utility/printMsg.js";
-import { explain, suppression } from "../../taintwire/confined.js";
+import { explain, notes, suppression } from "../../taintwire/confined.js";
 import { toSarifResult } from "../../taintwire/index.js";
 import { getTaintwireIncludeVendor } from "../../utility/globals.js";
 
@@ -41,8 +41,8 @@ export const isVendorChunk = (code: string): boolean => {
 /** Rule metadata for an EngineOutput. */
 export type FindingMeta = Pick<EngineOutput, "ruleName" | "ruleType" | "ruleDescription" | "ruleAuthor" | "ruleTech">;
 
-/** An annotation row as taintwire returns it; `barrier` needs taintwire 0.2.0-alpha.9 or later, older ones leave it out. */
-type Row = PgqInterceptor & { barrier?: string };
+/** An annotation row as taintwire returns it. `barrier` needs taintwire 0.2.0-alpha.9, `note` a later one; older ones leave them out. */
+type Row = PgqInterceptor & { barrier?: string; note?: string };
 
 /**
  * Print a runPgq finding and turn it into an EngineOutput: the rule's own message (its diagnostic), and the location
@@ -60,11 +60,13 @@ export const toEngineOutput = async (
     const code = (await graph.code(f.id)).slice(0, MAX_CODE);
     const via = f.source ? ` <- ${at(f.source)} (${f.hops} hops)` : "";
     const sup = suppression(f);
+    const why = notes(f);
     const print = !sup.suppressed || showExplained;
     if (print) {
         printMsg(SEVERITY_MSG[f.severity], message);
         printMsg(MSG.Plain, `${at(f)}${via}\n${code}`);
         if (sup.suppressed) printMsg(MSG.Info, `[i] suppressed: true, ${sup.suppressReason}`);
+        for (const n of why.notes ?? []) printMsg(MSG.Info, `[i] Might be a false positive: ${n}`);
     }
     const withCode = async (rows: Row[] = []): Promise<EngineInterceptor[]> => {
         const out: EngineInterceptor[] = [];
@@ -76,6 +78,7 @@ export const toEngineOutput = async (
                 location: at(i),
                 code: src,
                 ...(i.barrier && { barrier: i.barrier }),
+                ...(i.note && { note: i.note }),
             });
         }
         return out;
@@ -105,6 +108,7 @@ export const toEngineOutput = async (
         ...(confinements.length ? { confinements } : {}),
         ...(interceptors.length + confinements.length > 0 && { explanation: explain(f) }),
         ...sup,
+        ...why,
     };
 };
 

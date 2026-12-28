@@ -22,6 +22,8 @@ export interface EngineOutput {
     suppressed?: boolean;
     /** taintwire: the barrier rows, when suppressed. */
     suppressReason?: string;
+    /** taintwire: why the finding might be a false positive, as the query pack says; it is still reported. */
+    notes?: string[];
 }
 
 /** Interceptors and confinements explain a finding separately; a side is present only when the finding has rows of it. */
@@ -39,6 +41,8 @@ export interface EngineInterceptor {
     code: string;
     /** Why the row fully restricts the value, when the query pack declares it a barrier. */
     barrier?: string;
+    /** Why the row means that the finding might be a false positive, when the query pack says so. */
+    note?: string;
 }
 
 /**

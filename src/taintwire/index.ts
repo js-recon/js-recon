@@ -11,7 +11,7 @@ import { listFilesRecursive, listJsFiles } from "../utility/listFiles.js";
 import { initTaintwireQueries } from "../analyze/helpers/initRules.js";
 import CONFIG from "../globalConfig.js";
 import type { EngineOutput } from "../analyze/helpers/outputHelper.js";
-import { explain, suppression } from "./confined.js";
+import { explain, notes, suppression } from "./confined.js";
 
 // Same per-file cap as map's taintwire resolvers: bigger files are vendor bundles that cost more than they find.
 const MAX_FILE_SIZE_BYTES = 8 * 1024 * 1024;
@@ -365,6 +365,7 @@ export const sarifResult = (f: PgqFinding, code: string, codes: string[] = [], c
         column: i.col + 1,
         ...(code !== undefined && { code }),
         ...((i as { barrier?: string }).barrier && { barrier: (i as { barrier?: string }).barrier }),
+        ...((i as { note?: string }).note && { note: (i as { note?: string }).note }),
     });
     const label = (i: PgqInterceptor) => (i.kind === "check" ? `check: ${i.text}` : `${i.kind}, ${i.text}`);
     const sup = suppression(f);
@@ -416,6 +417,7 @@ export const sarifResult = (f: PgqFinding, code: string, codes: string[] = [], c
             ...(its.length > 0 && { interceptors: its.map(row) }),
             ...(cns.length > 0 && { confinements: cns.map(row) }),
             ...(its.length + cns.length > 0 && { explanation: explain(f) }),
+            ...notes(f),
         },
     };
 };

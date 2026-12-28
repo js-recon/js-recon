@@ -4,8 +4,9 @@
  * (taintwire-queries `lib/barriers.pgq`). Rows without one are annotations: a guard, a check, a position or an
  * escape that a payload can still work around. `taintwire analyze` hides a finding with a barrier row from the
  * console unless --show-explained-fp, and writes `suppressed` / `suppressReason` for every finding.
+ * A row's `note` is weaker: why the finding might be a false positive. It never suppresses.
  */
-type Row = { kind: string; barrier?: string };
+type Row = { kind: string; barrier?: string; note?: string };
 
 /** Each row with a barrier as "kind: reason", once. */
 const barriers = (rows: Row[] = []) => [
@@ -37,4 +38,10 @@ export const suppression = (f: { interceptors?: Row[]; confinements?: Row[] }) =
         ...barriers(f.confinements).map((r) => `confinement ${r}`),
     ];
     return { suppressed: why.length > 0, ...(why.length > 0 && { suppressReason: why.join("; ") }) };
+};
+
+/** A finding's `notes`: the pack's reasons why it might be a false positive, each once. Undefined without any. */
+export const notes = (f: { interceptors?: Row[]; confinements?: Row[] }) => {
+    const all = new Set([...(f.interceptors ?? []), ...(f.confinements ?? [])].flatMap((r) => r.note ?? []));
+    return all.size ? { notes: [...all] } : {};
 };
